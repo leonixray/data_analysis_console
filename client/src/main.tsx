@@ -54,7 +54,7 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, { failed: boo
         <div style={{ maxWidth: "420px", textAlign: "center" }}>
           <p style={{ fontSize: "18px", fontWeight: 700, marginBottom: "8px" }}>页面加载出错</p>
           <p style={{ fontSize: "14px", lineHeight: 1.7, color: "var(--dim)", marginBottom: "20px" }}>
-            多半是浏览器里存着旧版本的页面缓存。清除本地缓存并重新加载即可恢复，服务器上的数据不受影响。
+            本地缓存已过期，清除后重新加载。
           </p>
           <button
             type="button"
@@ -62,7 +62,7 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, { failed: boo
             style={{
               minHeight: "44px",
               padding: "0 20px",
-              borderRadius: "10px",
+              borderRadius: "6px",
               border: "none",
               background: "var(--accent)",
               color: "#fff",

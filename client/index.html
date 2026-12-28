@@ -1,13 +1,21 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
-    <meta name="color-scheme" content="light dark" />
-    <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
-         lives outside the space's routes and fails auth. -->
-    <link rel="icon" href="data:," />
-    <title>数据分析管控台</title>
+    <!-- No user-scalable=no / maximum-scale: pinch-zoom is an
+         accessibility requirement (WCAG 1.4.4), not a nuisance. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="description" content="市场数据终端：中债、美股、A股、港股、黄金与宏观指标的历史百分位、规则化决策信号与异动榜。" />
+    <meta property="og:title" content="市场数据终端" />
+    <meta property="og:description" content="中债、美股、A股、港股、黄金与宏观指标的历史百分位与规则化决策信号。" />
+    <meta property="og:type" content="website" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0b0e11" />
+    <!-- Inline SVG icon (red/green bars on the terminal background):
+         no /favicon.ico fetch, which lives outside the space's routes
+         and fails auth. -->
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0e11'/%3E%3Crect x='6' y='14' width='5' height='12' fill='%23f6465d'/%3E%3Crect x='14' y='8' width='5' height='18' fill='%23e8ecf1'/%3E%3Crect x='22' y='11' width='5' height='15' fill='%23089981'/%3E%3C/svg%3E" />
+    <title>市场数据终端</title>
     <script src="./src/main.tsx" type="module"></script>
   </head>
   <body>
@@ -15,5 +23,6 @@
       data-generated-space-root=""
       data-generated-space-slug="shu-ju-fen-xi-guan-kong-tai"
     ></div>
+    <noscript><p style="padding:24px;color:#e8ecf1;background:#0b0e11;font-family:sans-serif">市场数据终端需要启用 JavaScript 才能显示行情数据。</p></noscript>
   </body>
 </html>

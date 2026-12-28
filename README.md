@@ -95,6 +95,8 @@ bun run start # 先构建客户端 + 服务端包，再起服务；默认 http:/
 | `DATABASE_PATH` | `data/app.db` | SQLite 路径（相对仓库根；不存在自动建表） |
 | `REFRESH_INTERVAL_MINUTES` | `60` | 定时刷新间隔分钟数，`0` 关闭 |
 | `REFRESH_ON_START` | `auto` | `auto`：库空时启动后回填；`always`：每次启动都回填；`never`：不回填 |
+| `SITE_AUTH_HASH` | （空） | 站点登录门：填 `SHA256("账号:密码")` 十六进制后全站需登录；不填则登录门关闭（见下） |
+| `ADMIN_TOKEN` | （空） | 写/刷新类 action 的管理员令牌；不填则全部拒绝 |
 
 数据持久化：数据库就是 `DATABASE_PATH` 那个文件，拷走即备份；删库重起会重新全量回填。
 
@@ -117,6 +119,16 @@ docker compose up -d --build
 - **无跨端广播**：Muse 版动作写库后会推所有打开的页面刷新；独立版没有这个推送，各浏览器标签按自己的 staleTime（30 秒）重新拉取。
 - **无 agent / 推理 / 工具调用**：塔本身不用这些（动作只用 `ctx.db`、`ctx.executePrivileged`、`ctx.invalidateQueries`），独立版里调用它们会直接报错。
 - **健康检查**：独立版多一个 `GET /healthz`（`{ok, series, uptimeSec}`）。
+
+## 站点登录门（独立版 / Docker）
+
+没有内置默认账号。**不设置 `SITE_AUTH_HASH` 时登录门关闭**，任何人打开地址就能看（局域网自用默认）；要启用登录，把 `SHA256("账号:密码")` 的十六进制写进 `.env` 并重启：
+
+```bash
+printf '账号:密码' | sha256sum   # 把输出填到 .env 的 SITE_AUTH_HASH=
+```
+
+启用后全站页面/API 需登录（7 天会话 cookie，同一 IP 错 5 次锁 10 分钟；改哈希旧会话失效），`/healthz` 除外。暴露到公网前务必设置它，并同时设置 `ADMIN_TOKEN`（写/刷新类 action 的令牌，未设置时全部拒绝）。
 
 ## 配置 Token
 

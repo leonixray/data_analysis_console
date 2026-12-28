@@ -1,118 +1,399 @@
-/* F-P2-7: no external web-font dependency. Serif headings use a pure
-   system font stack (see .font-serif-sc below) so rendering is identical
-   in every network environment and the page issues zero font requests. */
+/* Professional dark terminal theme (Bloomberg / TradingView density).
+   Dark-only: the public page is a market-data terminal, not a document.
+   No external fonts — system sans stack, tabular numerals everywhere. */
 @import "tailwindcss";
 @import "tailwindcss-safe-area";
 
 @theme {
   --text-xs: 12px;
   --text-xs--line-height: 16px;
-  --text-sm: 14px;
-  --text-sm--line-height: 20px;
-  --text-base: 16px;
-  --text-base--line-height: 24px;
-  --text-lg: 18px;
-  --text-lg--line-height: 28px;
-  --text-xl: 20px;
-  --text-xl--line-height: 28px;
-  --text-2xl: 24px;
-  --text-2xl--line-height: 32px;
-  --text-3xl: 30px;
-  --text-3xl--line-height: 36px;
-  --text-4xl: 36px;
+  --text-sm: 13px;
+  --text-sm--line-height: 18px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-lg: 15px;
+  --text-lg--line-height: 21px;
+  --text-xl: 18px;
+  --text-xl--line-height: 24px;
+  --text-2xl: 25px;
+  --text-2xl--line-height: 30px;
+  --text-3xl: 26px;
+  --text-3xl--line-height: 32px;
+  --text-4xl: 34px;
   --text-4xl--line-height: 40px;
-  --text-5xl: 48px;
-  --text-5xl--line-height: 52px;
+  --text-5xl: 44px;
+  --text-5xl--line-height: 50px;
 }
 
 :root {
-  color-scheme: light dark;
-  --bg: #f6f4ee;
-  --surface: #fffdf8;
-  --surface-2: #efeadd;
-  --text: #16232c;
-  --dim: #6f6a5e;
-  --border: #e3ddcf;
-  --accent: #b03a2e;
-  --radius: 12px;
-  --shadow-card: 0 1px 2px rgb(22 35 44 / 0.05), 0 6px 16px -8px rgb(22 35 44 / 0.12);
+  color-scheme: dark;
+  /* v2.3: three background tiers pulled apart (bg < surface < surface-2)
+     so cards read as raised panels; border softened to a hairline. */
+  --bg: #090c10;
+  --surface: #121922;
+  --surface-2: #1a2331;
+  --text: #e9edf3;
+  /* v2.3: brightened one step (#8a94a6 -> #9dabbe): ~7.6:1 on surface,
+     comfortably AA for the 12px auxiliary text that uses it. */
+  --dim: #9dabbe;
+  --border: #232f42;
+  --accent: #2962ff;
+  /* Accent as TEXT on dark surfaces: #2962ff is only 3.4-4.0:1 there
+     (fails WCAG AA 4.5:1 for the 11-13px links/labels that use it);
+     this lighter step is 5.3-6.1:1. --accent stays for fills/borders
+     (white on it is 4.9:1). */
+  --accent-text: #5b8cff;
+  --radius: 8px;
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.35);
+  /* v2.3 spacing rhythm 4/8/12/16/24 + type tiers + one colour palette
+     for moves/signals/warnings (values alias the semantic colours). */
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-6: 24px;
+  --fs-title: 16px; --fs-body: 14px; --fs-aux: 12px; --fs-num: 26px;
+  --lh-body: 1.55;
+  --sig-buy: var(--up); --sig-reduce: var(--gold);
+  --sig-hold: var(--dim); --sig-avoid: var(--avoid);
   --space-surface: var(--surface);
-  --space-surface-alt: var(--surface);
+  --space-surface-alt: var(--surface-2);
   --space-muted: var(--dim);
   --space-border: var(--border);
   --space-accent: var(--accent);
-  --up: #c0392b;
-  --down: #1e7d4f;
-  --gold: #a97e1f;
-  /* F-P2-1 unified selector chips: the UNSELECTED chip is a dark slate
-     chip with light text in BOTH colour modes (the value equals the
-     dark-mode --surface-2, so light mode now matches what dark mode
-     always showed instead of the pale #efeadd). Deliberately NOT
-     overridden in the dark block below — one chip look site-wide.
-     The SELECTED chip is --accent + white text everywhere, including
-     the cloud map's internal option groups. */
-  --chip-bg: #1c2d38;
-  --chip-text: #ece9df;
+  /* 中国习惯：红涨绿跌 */
+  /* #f23645 was 4.3:1 on --surface-2 (small涨跌 text fails AA);
+     #f6465d is 4.75:1 there, 5.5:1 on --bg. */
+  --up: #f6465d;
+  --down: #089981;
+  --gold: #e3b341;
+  /* 回避信号专用橙：与跌绿 (--down) 分开，避免「回避」被读成「下跌」。
+     #f0a35e on --surface ≈ 7:1，满足 AA。红涨绿跌不变。 */
+  --avoid: #f0a35e;
+  --warn: #e3b341;
+  --chip-bg: #171e28;
+  --chip-text: #aeb8c6;
+  /* v2.8 content width: one variable for the page column
+     (was hard-coded max-w-[1440px] in App.tsx; .content-wrap and
+     the attribute override at the end of this file read it). */
+  --content-w: 1560px;
+  /* v2.8 semantic colours: red/green (--up/--down) mean price
+     direction ONLY. Good/bad judgements (cheap/expensive, healthy/
+     risky) use blue/orange so a "good" badge can never be misread
+     as "falling" or a "bad" one as "rising". */
+  --good: #5b8cff;
+  --good-bg: rgb(91 140 255 / 0.14);
+  --bad: #f0a35e;
+  --bad-bg: rgb(240 163 94 / 0.14);
+  --neutral-badge: var(--dim);
+  --neutral-badge-bg: rgb(157 171 190 / 0.12);
+  /* Stale-data orange (distinct from --warn gold): lag badges. */
+  --stale: #fb923c;
+  --stale-bg: rgb(251 146 60 / 0.15);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0d151c;
-    --surface: #15222c;
-    --surface-2: #1c2d38;
-    --text: #edf1ee;
-    --dim: #9aa5a0;
-    --border: #27363f;
-    --accent: #e0654f;
-    --shadow-card: 0 1px 2px rgb(0 0 0 / 0.45), 0 8px 20px -10px rgb(0 0 0 / 0.55);
-    --up: #e0654f;
-    --down: #3fae74;
-    --gold: #d3a94e;
-  }
-}
+::selection { background: var(--accent); color: #fff; }
 
-::selection {
-  background: var(--accent);
-  color: #fff;
-}
+.no-scrollbar { scrollbar-width: none; }
+/* Edge fade for the horizontally scrolling module nav: signals there
+   are more tabs off-screen (the scrollbar itself is hidden). */
+.nav-fade { mask-image: linear-gradient(90deg, transparent, #000 20px, #000 calc(100% - 20px), transparent); }
+.no-scrollbar::-webkit-scrollbar { display: none; }
 
-/* Horizontally scrolling chip rows (module nav) without a visible bar. */
-.no-scrollbar {
-  scrollbar-width: none;
-}
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
-}
-
-/* Serif display stack for headings and key figures. Locally installed
-   Noto Serif SC / Source Han Serif win when present (no download);
-   otherwise the platform's bundled CJK serif: Songti SC / STSong on
-   Apple devices, SimSun / FangSong on Windows, Noto Serif CJK on
-   Android/Linux. Same stack everywhere — no web font is ever fetched. */
+/* Legacy heading class, now the terminal sans — headings and key
+   figures share one stack so numbers align with labels. */
 .font-serif-sc {
-  font-family: "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong", "STSongti-SC-Bold", "SimSun", "NSimSun", "FangSong", serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  letter-spacing: -0.01em;
 }
 
-/* Phone tap targets: at least 32px tall. */
 @layer base {
-  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
-    min-height: 2rem;
-  }
-  /* Phone touch targets ≥44px (M-P1-2): below the sm breakpoint every
-     tappable control is at least 44px tall — nav chips, window pills,
-     refresh, period switchers, selectors, in-card buttons. Desktop
-     (≥640px) keeps the compact 32px sizing above. The cloud treemap's
-     absolutely-positioned tiles and group header strips are exempt:
-     their geometry is the chart itself (percentage heights, min-h-0),
-     so the rule skips .absolute elements. */
-  @media (max-width: 639px) {
-    button:not(.absolute), [role="button"]:not(.absolute), select, summary, input:not([type="checkbox"], [type="radio"]) {
-      min-height: 44px;
-    }
-  }
-  /* Trading-terminal numerals: every digit the same width, so prices,
-     yields and table columns line up vertically everywhere. */
+  html { background: var(--bg); }
   body {
+    overflow-x: clip; /* 375px safety net: no page-level sideways scroll (clip, unlike hidden, keeps sticky header working) */
+    -webkit-tap-highlight-color: transparent;
+    text-size-adjust: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    font-size: var(--fs-body);
+    line-height: var(--lh-body);
     font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2rem; }
+  @media (max-width: 639px) {
+    button:not(.absolute), [role="button"]:not(.absolute), select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 40px; }
+  }
+  button { cursor: pointer; }
+  button { transition: filter 100ms linear, background-color 100ms linear, border-color 100ms linear; }
+  button:hover { filter: brightness(1.12); }
+  button:active { filter: brightness(0.96); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  thead th { color: var(--dim); font-weight: 500; white-space: nowrap; }
+  tbody tr { transition: background-color 80ms linear; }
+  tbody tr:hover { background: var(--surface-2); }
+  details > summary { list-style: none; cursor: pointer; }
+  details > summary::-webkit-details-marker { display: none; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: #2a3444; border: 1px solid var(--bg); border-radius: 4px; }
+  * { scrollbar-width: thin; scrollbar-color: #2a3444 transparent; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
   }
 }
+
+/* ---- v2.2 前端层级与过渡（字号：数值 24-28 / 卡片标题 13 /
+   模块标题 16 / 页签 14，JSX 侧按此取值） ---- */
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+.fade-in { animation: fade-in 120ms ease-out; }
+/* 图表占位：固定高 + aspect-ratio 兜底，加载前后不抖 */
+.chart-frame { height: 190px; aspect-ratio: 16 / 6; max-height: 220px; min-height: 180px; }
+@media (max-width: 767px) { .chart-frame { height: 180px; } }
+/* 卡片 hover 提亮（按钮已有 brightness，卡片用边框+底色） */
+.hover-lift { transition: border-color 120ms linear, background-color 120ms linear, box-shadow 120ms linear; }
+.hover-lift:hover { border-color: #33445e; background: var(--surface-2); box-shadow: 0 2px 8px rgb(0 0 0 / 0.4); }
+/* v2.3 shared card shell: padding/gap follow the spacing rhythm. */
+.card-shell { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-card); padding: var(--sp-3); }
+@media (min-width: 640px) { .card-shell { padding: var(--sp-4); } }
+/* Amber stale-data badge (v2.3 item 13). */
+.stale-badge { display: inline-block; border-radius: 999px; background: rgb(227 179 65 / 0.15); color: var(--warn); padding: 1px 8px; font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap; }
+/* Percentile track ticks 0/50/100 (v2.3 item 8). */
+.pct-ticks { display: flex; justify-content: space-between; font-size: 12px; line-height: 1.4; color: var(--dim); font-variant-numeric: tabular-nums; }
+/* 异动榜行高 32px（覆盖移动端 button 40px 下限） */
+button.mover-row { min-height: 32px; height: 32px; }
+/* 表格涨跌列浅色 data bar：--bar-pct 0-100，--bar-color 红/绿 */
+td.data-bar { background-image: linear-gradient(to left, var(--bar-color) 0, var(--bar-color) calc(var(--bar-pct, 0) * 1%), transparent calc(var(--bar-pct, 0) * 1%)); background-size: 100% 55%; background-repeat: no-repeat; background-position: right center; }
+/* 缺失值统一灰色「—」 */
+.missing { color: var(--dim); }
+/* 编年史正文：限宽 820、行距 1.8（表格/图表不受限） */
+.chronicle-prose p { max-width: 820px; line-height: 1.8; }
+
+/* ---- v2.5 card-grid: strict CSS grid. Every card in a row has the
+   SAME width and height; column edges line up across rows (1fr tracks).
+   A short last row keeps the column width of the rows above — cards
+   never stretch wider than their row-mates (v2.4 flex-grow made the
+   last row visibly wider, which read as misalignment). Mobile single
+   column unless cg-base2 (2 equal columns). ---- */
+.card-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-items: stretch; }
+.card-grid.cg-gap3 { gap: 12px; }
+.card-grid > * { min-width: 0; height: 100%; display: flex; flex-direction: column; }
+.card-grid.cg-base2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (min-width: 640px) {
+  .card-grid.cg2, .card-grid.cg23, .card-grid.cg234, .card-grid.cg24 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card-grid.cg-sm3, .card-grid.cg235, .card-grid.cg234b, .card-grid.cg236 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 768px) {
+  .card-grid.cg-md2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card-grid.cg-md3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 1024px) {
+  .card-grid.cg-lg2, .card-grid.cg24 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card-grid.cg23, .card-grid.cg234, .card-grid.cg-lg3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .card-grid.cg235 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .card-grid.cg236 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid.cg234b { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (min-width: 1280px) {
+  .card-grid.cg-xl2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card-grid.cg234, .card-grid.cg24 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+/* v2.5 leverage/sentiment trio: hatched percentile track for the
+   short-window FINRA read (not comparable with the 5y CN window). */
+.pct-hatched { background-image: repeating-linear-gradient(45deg, rgb(154 167 184 / 0.35) 0 4px, rgb(154 167 184 / 0.12) 4px 8px) !important; }
+
+/* ---- v2.9 balanced rows: NO centered orphan cards ------------------
+   Full rows are untouched (equal width/height, edges aligned). The
+   primary fix is upstream: groups are completed to a divisible count
+   with real indicators (signals 3/6 per group, macro 6, money 10,
+   hero 6, chips 30, ...). These rules are only the conditional
+   fallback for dynamic groups whose count changes with data
+   availability / filtering / event counts:
+   - remainder 1: the FIRST card spans the full row as a featured
+     card and the rest divide evenly (never a narrow card centered
+     with voids on both sides);
+   - remainder r>1: the first row holds r wider cards and the
+     remaining rows are full, so every row is filled edge to edge
+     and symmetric.
+   Ranges are bounded per class so a class that changes column count
+   at a wider breakpoint never inherits the narrower rule. */
+@media (max-width: 639px) {
+  .card-grid.cg-base2, .card-grid.cg-chips:has(> :nth-child(odd):last-child) > :first-child { grid-column: 1 / -1; }
+}
+@media (min-width: 640px) {
+  .card-grid.cg2:has(> :nth-child(odd):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg-sm3:has(> :nth-child(3n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg-sm3:has(> :nth-child(3n+2):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid.cg-sm3:has(> :nth-child(3n+2):last-child) > * { grid-column: span 2; }
+  .card-grid.cg-sm3:has(> :nth-child(3n+2):last-child) > :nth-child(-n+2) { grid-column: span 3; }
+}
+@media (min-width: 640px) and (max-width: 1023px) {
+  .card-grid:is(.cg23, .cg234):has(> :nth-child(odd):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid:is(.cg235, .cg236, .cg234b, .cg-chips):has(> :nth-child(3n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid:is(.cg235, .cg236, .cg234b, .cg-chips):has(> :nth-child(3n+2):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid:is(.cg235, .cg236, .cg234b, .cg-chips):has(> :nth-child(3n+2):last-child) > * { grid-column: span 2; }
+  .card-grid:is(.cg235, .cg236, .cg234b, .cg-chips):has(> :nth-child(3n+2):last-child) > :nth-child(-n+2) { grid-column: span 3; }
+}
+@media (min-width: 640px) and (max-width: 1279px) {
+  .card-grid.cg24:has(> :nth-child(odd):last-child) > :first-child { grid-column: 1 / -1; }
+}
+@media (min-width: 768px) {
+  .card-grid.cg-md2:has(> :nth-child(odd):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg-md3:has(> :nth-child(3n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg-md3:has(> :nth-child(3n+2):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid.cg-md3:has(> :nth-child(3n+2):last-child) > * { grid-column: span 2; }
+  .card-grid.cg-md3:has(> :nth-child(3n+2):last-child) > :nth-child(-n+2) { grid-column: span 3; }
+}
+@media (min-width: 1024px) {
+  .card-grid.cg-lg2:has(> :nth-child(odd):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid:is(.cg23, .cg-lg3):has(> :nth-child(3n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid:is(.cg23, .cg-lg3):has(> :nth-child(3n+2):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid:is(.cg23, .cg-lg3):has(> :nth-child(3n+2):last-child) > * { grid-column: span 2; }
+  .card-grid:is(.cg23, .cg-lg3):has(> :nth-child(3n+2):last-child) > :nth-child(-n+2) { grid-column: span 3; }
+  .card-grid.cg234b:has(> :nth-child(4n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg234b:has(> :nth-child(4n+2):last-child):not(:has(> :nth-child(6))) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card-grid.cg234b:has(> :nth-child(4n+2):last-child):has(> :nth-child(6)) { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .card-grid.cg234b:has(> :nth-child(4n+2):last-child):has(> :nth-child(6)) > :nth-child(-n+6) { grid-column: span 4; }
+  .card-grid.cg234b:has(> :nth-child(4n+2):last-child):has(> :nth-child(6)) > :nth-child(n+7) { grid-column: span 3; }
+  .card-grid.cg234b:has(> :nth-child(4n+3):last-child) { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .card-grid.cg234b:has(> :nth-child(4n+3):last-child) > :nth-child(-n+3) { grid-column: span 4; }
+  .card-grid.cg234b:has(> :nth-child(4n+3):last-child) > :nth-child(n+4) { grid-column: span 3; }
+  .card-grid.cg235:has(> :nth-child(5n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg235:has(> :nth-child(5n+2):last-child) { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+  .card-grid.cg235:has(> :nth-child(5n+2):last-child) > :nth-child(-n+2) { grid-column: span 5; }
+  .card-grid.cg235:has(> :nth-child(5n+2):last-child) > :nth-child(n+3) { grid-column: span 2; }
+  .card-grid.cg235:has(> :nth-child(5n+3):last-child) { grid-template-columns: repeat(15, minmax(0, 1fr)); }
+  .card-grid.cg235:has(> :nth-child(5n+3):last-child) > :nth-child(-n+3) { grid-column: span 5; }
+  .card-grid.cg235:has(> :nth-child(5n+3):last-child) > :nth-child(n+4) { grid-column: span 3; }
+  .card-grid.cg235:has(> :nth-child(5n+4):last-child) { grid-template-columns: repeat(20, minmax(0, 1fr)); }
+  .card-grid.cg235:has(> :nth-child(5n+4):last-child) > :nth-child(-n+4) { grid-column: span 5; }
+  .card-grid.cg235:has(> :nth-child(5n+4):last-child) > :nth-child(n+5) { grid-column: span 4; }
+  .card-grid.cg236:has(> :nth-child(6n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg236:has(> :nth-child(6n+2):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid.cg236:has(> :nth-child(6n+2):last-child) > :nth-child(-n+2) { grid-column: span 3; }
+  .card-grid.cg236:has(> :nth-child(6n+2):last-child) > :nth-child(n+3) { grid-column: span 1; }
+  .card-grid.cg236:has(> :nth-child(6n+3):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid.cg236:has(> :nth-child(6n+3):last-child) > :nth-child(-n+3) { grid-column: span 2; }
+  .card-grid.cg236:has(> :nth-child(6n+3):last-child) > :nth-child(n+4) { grid-column: span 1; }
+  .card-grid.cg236:has(> :nth-child(6n+4):last-child) { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .card-grid.cg236:has(> :nth-child(6n+4):last-child) > :nth-child(-n+4) { grid-column: span 3; }
+  .card-grid.cg236:has(> :nth-child(6n+4):last-child) > :nth-child(n+5) { grid-column: span 2; }
+  .card-grid.cg236:has(> :nth-child(6n+5):last-child) { grid-template-columns: repeat(30, minmax(0, 1fr)); }
+  .card-grid.cg236:has(> :nth-child(6n+5):last-child) > :nth-child(-n+5) { grid-column: span 6; }
+  .card-grid.cg236:has(> :nth-child(6n+5):last-child) > :nth-child(n+6) { grid-column: span 5; }
+}
+@media (min-width: 1024px) and (max-width: 1279px) {
+  .card-grid.cg234:has(> :nth-child(3n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg234:has(> :nth-child(3n+2):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid.cg234:has(> :nth-child(3n+2):last-child) > * { grid-column: span 2; }
+  .card-grid.cg234:has(> :nth-child(3n+2):last-child) > :nth-child(-n+2) { grid-column: span 3; }
+}
+@media (min-width: 1280px) {
+  .card-grid.cg-xl2:has(> :nth-child(odd):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid:is(.cg234, .cg24):has(> :nth-child(4n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid:is(.cg234, .cg24):has(> :nth-child(4n+2):last-child):not(:has(> :nth-child(6))) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card-grid:is(.cg234, .cg24):has(> :nth-child(4n+2):last-child):has(> :nth-child(6)) { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .card-grid:is(.cg234, .cg24):has(> :nth-child(4n+2):last-child):has(> :nth-child(6)) > :nth-child(-n+6) { grid-column: span 4; }
+  .card-grid:is(.cg234, .cg24):has(> :nth-child(4n+2):last-child):has(> :nth-child(6)) > :nth-child(n+7) { grid-column: span 3; }
+  .card-grid:is(.cg234, .cg24):has(> :nth-child(4n+3):last-child) { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .card-grid:is(.cg234, .cg24):has(> :nth-child(4n+3):last-child) > :nth-child(-n+3) { grid-column: span 4; }
+  .card-grid:is(.cg234, .cg24):has(> :nth-child(4n+3):last-child) > :nth-child(n+4) { grid-column: span 3; }
+}
+/* Signal chips: 2 / 3 / 6 columns (30 chips divide evenly at every
+   breakpoint; balanced fallback above covers a changed count). */
+.card-grid.cg-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (min-width: 640px) { .card-grid.cg-chips { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 1024px) {
+  .card-grid.cg-chips { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+@media (min-width: 1024px) {
+  .card-grid.cg-chips:has(> :nth-child(6n+1):last-child) > :first-child { grid-column: 1 / -1; }
+  .card-grid.cg-chips:has(> :nth-child(6n+2):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid.cg-chips:has(> :nth-child(6n+2):last-child) > :nth-child(-n+2) { grid-column: span 3; }
+  .card-grid.cg-chips:has(> :nth-child(6n+2):last-child) > :nth-child(n+3) { grid-column: span 1; }
+  .card-grid.cg-chips:has(> :nth-child(6n+3):last-child) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .card-grid.cg-chips:has(> :nth-child(6n+3):last-child) > :nth-child(-n+3) { grid-column: span 2; }
+  .card-grid.cg-chips:has(> :nth-child(6n+3):last-child) > :nth-child(n+4) { grid-column: span 1; }
+  .card-grid.cg-chips:has(> :nth-child(6n+4):last-child) { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .card-grid.cg-chips:has(> :nth-child(6n+4):last-child) > :nth-child(-n+4) { grid-column: span 3; }
+  .card-grid.cg-chips:has(> :nth-child(6n+4):last-child) > :nth-child(n+5) { grid-column: span 2; }
+  .card-grid.cg-chips:has(> :nth-child(6n+5):last-child) { grid-template-columns: repeat(30, minmax(0, 1fr)); }
+  .card-grid.cg-chips:has(> :nth-child(6n+5):last-child) > :nth-child(-n+5) { grid-column: span 6; }
+  .card-grid.cg-chips:has(> :nth-child(6n+5):last-child) > :nth-child(n+6) { grid-column: span 5; }
+}
+/* v2.6: no single-character orphan lines in card prose. */
+p, li { text-wrap: pretty; }
+/* v2.6 chart caption: one fixed-height truncated line, full text on
+   hover (title attr) — captions never wrap to a 1-char orphan line
+   or push the stats block down unevenly across a row. */
+.chart-caption { height: 16px; line-height: 16px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* v2.6 percentile header row: label truncates, value+chip never wrap. */
+.pct-head > :first-child { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pct-head > :not(:first-child) { flex-shrink: 0; }
+
+/* ---- v2.7 text-overflow hardening -----------------------------------
+   Real-device: chip boxes were symmetric but long text overflowed both
+   sides and overlapped neighbours (flex column children default to
+   content width; .truncate alone does not constrain them). Every
+   grid child now clips, truncating elements are width-capped, and
+   pills/badges can never exceed their card. */
+.card-grid > * { overflow: hidden; }
+.truncate { max-width: 100%; }
+button { min-width: 0; }
+.stale-badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+/* Long table cells ellipsize instead of stretching the table/card. */
+td, th { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+/* Percentile header: allow the label to wrap to a 2nd line rather
+   than hard-truncate mid-explanation; value+chip stay put. */
+.pct-head { flex-wrap: wrap; row-gap: 2px; }
+.pct-head > :first-child { white-space: normal; overflow: visible; text-overflow: clip; }
+/* v2.7 sweep: every pill/badge caps at its container; long headings
+   wrap instead of pushing card edges. */
+[class~="rounded-full"] { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+h2, h3 { overflow-wrap: anywhere; }
+
+/* ---- v2.8 content width / chart fill / badges / nav pill --------
+   Additive layer: no v2.5–v2.7 grid or overflow
+   rule above is touched. ---- */
+/* Page column: use .content-wrap for new shells. The attribute
+   override retargets App.tsx's existing hard-coded max-w-[1440px]
+   column (header / nav / main) to --content-w until App adopts the
+   class — unlayered author CSS beats Tailwind's layered utility. */
+.content-wrap { width: 100%; max-width: var(--content-w); margin-inline: auto; }
+[class~="max-w-[1440px]"] { max-width: var(--content-w); }
+/* Chart fills its card: pair .card-chart (flex column, full height)
+   on the card with .chart-fill on the plot area; the svg/canvas
+   stretches to 100% × 100% instead of sitting at a fixed height
+   with dead space under it in a taller row-mate. */
+.card-chart { display: flex; flex-direction: column; height: 100%; min-width: 0; }
+.chart-fill { flex: 1 1 auto; width: 100%; height: 100%; min-height: 0; min-width: 0; }
+.chart-fill > svg, .chart-fill > canvas { display: block; width: 100%; height: 100%; }
+.chart-frame.chart-fill { height: auto; max-height: none; aspect-ratio: auto; }
+/* Lag badge recoloured orange (was --warn gold, which read as a
+   generic warning); geometry from the v2.3/v2.7 rules unchanged. */
+.stale-badge { background: var(--stale-bg); color: var(--stale); }
+/* Good/bad/neutral judgement badges — never red/green (see --good). */
+.badge-good, .badge-bad, .badge-neutral { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; border-radius: 999px; padding: 1px 8px; font-size: 12px; font-weight: 500; line-height: 1.5; }
+.badge-good { background: var(--good-bg); color: var(--good); }
+.badge-bad { background: var(--bad-bg); color: var(--bad); }
+.badge-neutral { background: var(--neutral-badge-bg); color: var(--neutral-badge); }
+/* Nav current-page capsule: .nav-pill for new navs; the aria-current
+   selector gives the existing module nav the same filled pill
+   without touching App.tsx markup. */
+.nav-pill { border-radius: 999px; }
+.nav-pill[aria-current="page"], nav[aria-label="模块导航"] button[aria-current="page"] { border-radius: 999px; border-bottom-color: transparent; background: var(--surface-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
+/* Percentile scale end labels: 低 0 … 50 … 100 高， so the bar's
+   direction is readable without guessing which end is low. Works on
+   the existing .pct-ticks (0/50/100) and on a bare .pct-end-labels
+   row for bars that carry no numeric ticks. */
+.pct-ticks > :first-child::before { content: "低 "; }
+.pct-ticks > :last-child::after { content: " 高"; }
+.pct-end-labels { display: flex; justify-content: space-between; font-size: 12px; line-height: 1.4; color: var(--dim); }
+.pct-end-labels > :first-child::before { content: "低 ← "; }
+.pct-end-labels > :last-child::after { content: " → 高"; }
+/* Overflow safety net (additive): media never exceeds its card,
+   long unbroken strings wrap instead of pushing card edges. */
+img, svg, canvas, video { max-width: 100%; }
+.card-shell { min-width: 0; }
+a { overflow-wrap: anywhere; }

@@ -1,27 +1,42 @@
-# 数据分析管控台 — Docker Compose。
-# 用法：cp .env.example .env（填 FRED/BEA key，可选），然后
+# 数据分析管控台 — Docker Compose（console 服务片段）。
+#
+# 用法：cp .env.example .env（填 ADMIN_TOKEN，FRED/BEA key 可选），然后
 #   docker compose up -d --build
 # 打开 http://localhost:3000。
 #
+# 可选代理：若你的网络需要经代理出网（如同 compose 网络里的 mihomo
+# 服务），保留下面的 http_proxy/https_proxy 与 depends_on；不需要代理
+# 时删掉 depends_on 与这两行环境变量即可，console 可独立运行。
+#
 # 数据持久化：./data 挂到容器内 /data（app.db 在里面）。
-# 密钥：优先用仓库根的 .env（required: false，没有也能起，只是
-# FRED/BEA 相关卡片显示“密钥未配置”）；也可以改 environment 直接传。
+# 密钥：.env（env_file 短语法要求 .env 存在，缺了 compose 直接报错，
+# 先 cp .env.example .env）。ADMIN_TOKEN 未配置时写/刷新类 action
+# 全部拒绝（公网防刷）；读接口走服务端内存缓存，不回源。
+#
+# 不用 Redis：单实例部署、NAS 内存有限，SQLite + 进程内内存缓存
+# 足够；加 Redis 只多一个常驻进程和故障点。
 
 services:
   console:
     build: .
     image: data-analysis-console:local
+    pull_policy: never
     container_name: data-analysis-console
     ports:
       - "${PORT:-3000}:3000"
     env_file:
-      - path: .env
-        required: false
+      - .env
     environment:
       PORT: "3000"
       DATABASE_PATH: /data/app.db
       REFRESH_INTERVAL_MINUTES: "${REFRESH_INTERVAL_MINUTES:-60}"
       REFRESH_ON_START: "${REFRESH_ON_START:-auto}"
+      # Bun 的 fetch 只认小写代理变量（大写 HTTP_PROXY 不生效）。
+      http_proxy: "http://mihomo:7890"
+      https_proxy: "http://mihomo:7890"
+      no_proxy: "localhost,127.0.0.1,::1,mihomo,cloudflared"
     volumes:
       - ./data:/data
+    depends_on:
+      - mihomo
     restart: unless-stopped

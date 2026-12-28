@@ -14,6 +14,9 @@
 FROM oven/bun:1 AS build
 WORKDIR /app
 COPY standalone/package.json standalone/bun.lock ./standalone/
+# postinstall runs src/ensure-root-node-modules.ts — it must exist before
+# bun install, or the install fails on a clean build context.
+COPY standalone/src/ensure-root-node-modules.ts ./standalone/src/
 RUN cd standalone && bun install --frozen-lockfile
 COPY . .
 RUN cd standalone && bun run build

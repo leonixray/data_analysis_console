@@ -27,6 +27,11 @@ import type { CloudGroup, CloudPeriodKey, CloudSession, CloudStock, TmRect } fro
 // tail never leaves a blank patch.
 // CLOUD_MIN_TILE_* survive only as the corner-mark (★/▽) gate.
 export const CLOUD_MIN_TILE_W = 66;
+/** v2.8 legibility floor: no tile label ever renders below 9px
+ *  physical. A tile that cannot fit a whole line at 9px is not
+ *  drawn (layout gate), and the keep-largest fallback either shows
+ *  one 9px ellipsised line or no text at all. */
+export const CLOUD_MIN_FONT_PX = 9;
 export const CLOUD_MIN_TILE_H = 36;
 
 export function cloudRet(s: CloudStock, p: CloudPeriodKey): number {
@@ -56,6 +61,11 @@ export const CLOUD_STAR_CODES = new Set(["MU", "GOOGL", "AVGO", "AAPL", "TSLA", 
  *  gray while 微软 +0.40% is already coloured. Same band drives the
  *  group-header breadth counts (flat = inside the band). */
 export const CLOUD_NEUTRAL = 0.2;
+/** True when a move paints neutral gray — includes exactly 0.0%
+ *  (and anything rounding to it): flat is gray, never red/green. */
+export function cloudIsNeutral(v: number): boolean {
+  return !Number.isFinite(v) || Math.abs(v) <= CLOUD_NEUTRAL;
+}
 
 /** Tile color on the map's own dark slate panel (same in both themes):
  *  RED up / GREEN down — the page-wide 红涨绿跌 convention, same as
@@ -105,18 +115,19 @@ export function cloudPctColor(v: number): string {
  *  rose / sat inside the neutral band / fell （科技 ↑37 →11 ↓42).
  *  Stocks with no value in the active session (premarket gaps) are
  *  simply not counted — never borrowed from the other session. */
-export function cloudBreadth(stocks: CloudStock[], p: CloudPeriodKey, session: CloudSession = "close"): { up: number; flat: number; down: number } {
+export function cloudBreadth(stocks: CloudStock[], p: CloudPeriodKey, session: CloudSession = "close"): { up: number; flat: number; down: number; missing: number } {
   let up = 0;
   let flat = 0;
   let down = 0;
+  let missing = 0;
   for (const s of stocks) {
     const v = cloudVal(s, p, session);
-    if (v == null) continue;
+    if (v == null) { missing++; continue; }
     if (v > CLOUD_NEUTRAL) up++;
     else if (v < -CLOUD_NEUTRAL) down++;
     else flat++;
   }
-  return { up, flat, down };
+  return { up, flat, down, missing };
 }
 
 /** Tile headline for a US/NDX stock: the common Chinese name when one
@@ -195,7 +206,7 @@ export type CloudTileTier = {
  *  bare code when the name itself does not fit whole). Inside a
  *  level, the headline first tries name + subline, then the name
  *  alone, then the code, and the cap line first tries its tier
- *  size, then 8px, then weight-only — a smaller complete line beats
+ *  size, then the 9px floor, then weight-only — a smaller complete line beats
  *  a bigger partial one. Font sizes step down with the tile.
  *  Returns null when not even one line fits whole: the stock is
  *  then not drawn at all. `pctText` / `priceText` are the exact
@@ -235,21 +246,20 @@ export function cloudTileTier(
     { headPx: 17, pctPx: 12, pricePx: 11, capPx: 10 },
     { headPx: 15, pctPx: 12, pricePx: 11, capPx: 10 },
     { headPx: 13, pctPx: 12, pricePx: 11, capPx: 10 },
-    { headPx: 10, pctPx: 9, pricePx: 9, capPx: 8 },
-    { headPx: 9, pctPx: 8, pricePx: 8, capPx: 8 },
+    { headPx: 10, pctPx: 9, pricePx: 9, capPx: 9 },
   ];
   for (const c of fullCombos) {
     if (ph < stackH([c.headPx, c.pctPx, c.pricePx, c.capPx])) continue;
     const headText = pickHead([fullHead, headline, s.code], c.headPx, 6);
     if (headText == null) continue;
     if (!fits(pctText, c.pctPx, 6) || !fits(priceText, c.pricePx, 6)) continue;
-    // The cap line first tries its tier size, then 8px, before it
-    // drops the 市值 half and keeps 权重 only.
+    // The cap line first tries its tier size, then the 9px floor,
+    // before it drops the 市值 half and keeps 权重 only.
     let cap: { text: string; px: number } | null = null;
     if (fits(fullCap, c.capPx, 6)) cap = { text: fullCap, px: c.capPx };
-    else if (c.capPx > 8 && fits(fullCap, 8, 6)) cap = { text: fullCap, px: 8 };
+    else if (c.capPx > CLOUD_MIN_FONT_PX && fits(fullCap, CLOUD_MIN_FONT_PX, 6)) cap = { text: fullCap, px: CLOUD_MIN_FONT_PX };
     else if (fits(weightOnly, c.capPx, 6)) cap = { text: weightOnly, px: c.capPx };
-    else if (c.capPx > 8 && fits(weightOnly, 8, 6)) cap = { text: weightOnly, px: 8 };
+    else if (c.capPx > CLOUD_MIN_FONT_PX && fits(weightOnly, CLOUD_MIN_FONT_PX, 6)) cap = { text: weightOnly, px: CLOUD_MIN_FONT_PX };
     if (cap == null) continue;
     return { level: 4, headPx: c.headPx, pctPx: c.pctPx, pricePx: c.pricePx, capPx: cap.px, headText, capText: cap.text };
   }
@@ -259,8 +269,7 @@ export function cloudTileTier(
     { headPx: 12, pctPx: 11 },
     { headPx: 11, pctPx: 10 },
     { headPx: 10, pctPx: 9 },
-    { headPx: 9, pctPx: 8 },
-    { headPx: 8, pctPx: 8 },
+    { headPx: 9, pctPx: 9 },
   ];
   for (const c of midCombos) {
     if (ph < stackH([c.headPx, c.pctPx])) continue;
@@ -272,7 +281,7 @@ export function cloudTileTier(
 
   // Level 1 — one line only: the name, or the code when the name
   // itself cannot fit whole at the smallest legible size.
-  for (const headPx of [11, 10, 9, 8]) {
+  for (const headPx of [11, 10, CLOUD_MIN_FONT_PX]) {
     if (ph < stackH([headPx])) continue;
     const headText = pickHead([headline, s.code], headPx, 4);
     if (headText == null) continue;

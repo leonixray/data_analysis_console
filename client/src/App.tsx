@@ -1,9 +1,16 @@
-import { createContext, useContext, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { Suspense, createContext, lazy, useContext, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
-import { FreshLine, ScrollHint, SectionHead, fmt, signed, stageTimeText } from "./shared";
-import { CloudView } from "./cloud/CloudView";
+import { EmptyState, FreshLine, ScrollHint, SectionHead, fmt, fmtBjTime, pctile, signed, stageTimeText } from "./shared";
+// Lazy boundary for the cloud map (~90KB of source, only used on its
+// own tab). NOTE: neither production build (SDK buildClient nor
+// standalone build-client.ts) sets Bun `splitting: true`, so today
+// this is inlined into the entry bundle and saves no bytes — it makes
+// enabling splitting a one-line build change later, with the
+// Suspense fallback already in place. Verified 2026-12-19: without
+// splitting Bun inlines dynamic imports; with it, a separate chunk.
+const CloudView = lazy(() => import("./cloud/CloudView").then((m) => ({ default: m.CloudView })));
 import { cloudBreadth } from "./cloud/utils";
 
 type Dashboard = ApiResponse<typeof api, "getDashboard">;
@@ -14,11 +21,11 @@ type Fib = Dashboard["fibs"][number];
 type Indicator = Dashboard["derived"][number];
 type Stats = NonNullable<Indicator["stats"]>;
 
-type View = "overview" | "cloud" | "chronicle" | "bonds" | "us" | "ussec" | "usdiv" | "cn" | "cnsec" | "hk" | "gold" | "macro" | "wallst" | "portfolio" | "calendar" | "history" | "signals" | "bottomtop" | "aihw" | "methods";
+type View = "overview" | "cloud" | "chronicle" | "bonds" | "us" | "ussec" | "secval" | "usdiv" | "cn" | "cnsec" | "hk" | "gold" | "macro" | "wallst" | "portfolio" | "calendar" | "history" | "signals" | "bottomtop" | "aihw" | "methods";
 type BondTab = "rate" | "credit" | "money";
 
 // ---------------------------------------------------------------------------
-// 统计窗口：图表与历史百分位共用同一个窗口（用户要求两者必须对得上）。
+// 统计窗口：图表与历史百分位共用同一个窗口（两者必须对得上）。
 // 切换窗口时服务端按同一 windowDays 切图表数据和百分位样本，永远一致。
 // 决策信号与历史回撤固定用全历史口径，不受此开关影响（卡片上会注明）。
 // ---------------------------------------------------------------------------
@@ -37,7 +44,7 @@ const WindowCtx = createContext<{ days: number; label: string }>({ days: 500, la
 // 窗口切换器（在这些页上切换窗口对页面内容毫无作用，只会白白重拉
 // 一遍 getDashboard）。其余页面（总览与各图表模块页）的图表与百分位
 // 都由同一个 windowDays 驱动，切换器只在那些页出现。
-const WINDOWLESS_VIEWS: View[] = ["cloud", "chronicle", "calendar", "methods", "aihw"];
+const WINDOWLESS_VIEWS: View[] = ["cloud", "chronicle", "calendar", "methods", "aihw", "secval"];
 
 function useWindowLabel(): string {
   return useContext(WindowCtx).label;
@@ -64,8 +71,10 @@ function useWindowLabel(): string {
 // the seed). v2 validation therefore also requires the aiHardware
 // arrays; any older or partial seed is dropped and the page falls
 // back to a plain network load, which self-heals the cache.
+// v3 (v126, 2026-11-25): same rule for the sectorValuation block —
+// a v2 seed lacks it, so it is dropped the same way.
 const DASH_SEED_KEY = "dash-seed-v1";
-const DASH_SEED_VERSION = 2;
+const DASH_SEED_VERSION = 3;
 type DashSeed = { windowDays: number; at: number; data: Dashboard };
 
 function readDashSeed(): DashSeed | null {
@@ -75,9 +84,14 @@ function readDashSeed(): DashSeed | null {
     const parsed = JSON.parse(raw) as { v?: number; windowDays?: number; at?: number; data?: Dashboard };
     const d = parsed.data;
     if (parsed.v !== DASH_SEED_VERSION || typeof parsed.windowDays !== "number" || typeof parsed.at !== "number" || !d) return null;
+    // v2.3: a seed older than 30 min is dropped outright — rendering it
+    // while a refetch lands is how pages mixed old/new snapshots.
+    if (Date.now() - parsed.at > 30 * 60_000) return null;
     if (typeof d.hasData !== "boolean" || !Array.isArray(d.instruments) || !Array.isArray(d.hero) || !Array.isArray(d.stages)) return null;
     const ai = d.aiHardware;
     if (!ai || !Array.isArray(ai.spots) || !Array.isArray(ai.gpus) || !Array.isArray(ai.hbm) || !Array.isArray(ai.news)) return null;
+    const sv = d.sectorValuation;
+    if (!sv || !Array.isArray(sv.sectors) || typeof sv.spx !== "object" || sv.spx === null) return null;
     return { windowDays: parsed.windowDays, at: parsed.at, data: d };
   } catch {
     return null;
@@ -124,7 +138,7 @@ function useNearViewport<T extends HTMLElement>(marginPx = 500) {
 }
 
 // ---------------------------------------------------------------------------
-// 方法库：写给小白的白话解释（固定文案，刷新不消耗 token）
+// 方法库：固定文案，默认折叠
 // ---------------------------------------------------------------------------
 
 type Method = { id: string; group: string; name: string; plain: string; read: string };
@@ -148,7 +162,7 @@ const METHODS: Method[] = [
     id: "termspread",
     group: "债券深钻",
     name: "期限利差（主口径 10年 − 1年）",
-    plain: "长债利息减短债利息，多出来的部分就是“为时间付的钱”。本台的主口径是 10年 − 1年：1 年期最贴近资金面和政策利率预期，量出来的利差对“钱松不松、长端贵不贵”最敏感，课程里的锚点（约 43.5bp、近 5 年百分位约 20%）用的就是这个口径。新闻和研报里最常引用的 10年 − 2年 是国际惯例（美债衰退预警同款），本台保留它作对照卡——两个口径短端不同，数值和百分位都不一样，别混着看。利差变负叫倒挂：借长期的反而比短期便宜，说明市场觉得未来会降息、经济会转弱。",
+    plain: "长债利息减短债利息，多出来的部分就是“为时间付的钱”。本台的主口径是 10年 − 1年：1 年期最贴近资金面和政策利率预期，量出来的利差对“钱松不松、长端贵不贵”最敏感，课程里的锚点（约 43.5bp、近 5 年历史百分位约 20%）用的就是这个口径。新闻和研报里最常引用的 10年 − 2年 是国际惯例（美债衰退预警同款），本台保留它作对照卡——两个口径短端不同，数值和百分位都不一样，别混着看。利差变负叫倒挂：借长期的反而比短期便宜，说明市场觉得未来会降息、经济会转弱。",
     read: "看利差的百分位：越低说明长债相对短债给的补偿越薄，追长债的性价比越差；走阔则是长端在变便宜或短端在变松。倒挂不是衰退本身，而是预警灯——历史上预警到衰退真正发生，中间常隔 1 年以上。",
   },
   {
@@ -191,13 +205,13 @@ const METHODS: Method[] = [
     group: "股票深钻",
     name: "板块轮动与相对强弱排名",
     plain: "大盘是一个平均数，平均数底下永远是冰火两重天：钱总是在板块之间轮动——这阵子追科技，过阵子躲到红利和银行里避险。判断轮动不看单个板块涨了多少，看它相对大盘“多涨了多少”（相对强弱）：持续跑赢 = 钱在流入，持续跑输 = 钱在撤离。",
-    read: "轮动榜按近 3 月跑赢基准的幅度排名：榜首板块趋势最强；同时看价格历史位置——跑赢很多又处在历史高位的板块，说明这段涨势已经走了很远、离历史高点很近，追涨要留意回撤风险（位置只说趋势与回撤，不说贵便宜）；榜尾突然转正，常是风格切换的第一个信号。",
+    read: "轮动榜按近 3 月跑赢基准的幅度排名：榜首板块趋势最强；同时看价格历史百分位——跑赢很多又处在历史高位的板块，说明这段涨势已经走了很远、离历史高点很近，追涨要留意回撤风险（位置只说趋势与回撤，不说贵便宜）；榜尾突然转正，常是风格切换的第一个信号。",
   },
   {
     id: "fibonacci",
     group: "股票深钻",
     name: "斐波那契回撤（52 周锚点）",
-    plain: "把一段趋势的低点和高点连起来，从终点往回按固定比例量出一条价格梯子：上涨波段从高点往下量 23.6% / 38.2% / 50% / 61.8% / 78.6%，每一档都是潜在支撑；跌破低点之后，再往下看 127.2% / 161.8% 扩展位。它的道理不是魔法数字，而是这些位置恰好是「涨幅回吐了三分之一、一半、六成」的地方——很多人的止损、止盈和限价单都挂在附近，于是它们真的会起作用。本台的锚点窗口固定为近 52 周：高点和低点都必须带日期（比如 QQQ 高 $762.86 在 2026-10-06、低 $555.60 在 2026-03-30），每次刷新重新计算，并且用第二数据源（Nasdaq 官方历史数据 / 东方财富美股日线）逐项核对日期与数值，对不上就如实标注、绝不拿旧数字充数。短线和长线的锚点要分开看，不能混成一张图。",
+    plain: "把一段趋势的低点和高点连起来，从终点往回按固定比例量出一条价格梯子：上涨波段从高点往下量 23.6% / 38.2% / 50% / 61.8% / 78.6%，每一档都是潜在支撑；跌破低点之后，再往下看 127.2% / 161.8% 扩展位。它的道理不是魔法数字，而是这些位置恰好是「涨幅回吐了三分之一、一半、六成」的地方——很多人的止损、止盈和限价单都挂在附近，于是它们真的会起作用。本台的锚点窗口固定为近 52 周：高点和低点都必须带日期（比如 QQQ 高 $762.86 在 2026-10-06、低 $555.60 在 2026-03-30），每次更新重新计算，并且用第二数据源（Nasdaq 官方历史数据 / 东方财富美股日线）逐项核对日期与数值，对不上就如实标注、绝不拿旧数字充数。短线和长线的锚点要分开看，不能混成一张图。",
     read: "现价离最近一档越近，这一档的表态越重要：守住（尤其 50% 与 61.8% 两档）说明回撤还在「正常喘气」范围；连续两根收盘跌破某一档（盘中扎破不算），才算这一档失守、要看下一档。挂限价单时把买单梯子放在回撤位附近、把失效线放在下一档之下，就是这张卡的标准用法。决策信号页的 QQQ / VOO 依据里会直接引用最近一档回撤位和它的价格。",
   },
   {
@@ -208,11 +222,60 @@ const METHODS: Method[] = [
     read: "顶栏左是时段 pill（1天/1周/1月/3月/6月/年初/1年），一点即换，整幅图的颜色与涨跌幅都跟着换：短时段看情绪，长时段看趋势；中间是指数 pill，点开是参考 App 那样的深色下拉菜单（顺序与分组照抄：标普、纳指、道指、罗素、美股，分隔线，全球、加密、ETF，分隔线，恒生、沪深 300、日经、KOSPI、台湾 50、斯托克 50、富时 100，底部一行休市状态）；右上角设置里切换板块/行业视图、真实比例/均匀浏览与缩放。美股多一个「盘前」pill：切过去后砖面与板块头全部是盘前口径，收盘数字不再出现。板块视图点标题条下钻一层按行业分组细看；行业视图一幅图看全市场所有行业，点行业标题条直接下钻到该行业的个股。砖右上角的小 ▽ 标的是该「板块·行业」组里体量最大的那只（可下钻组的领头砖），左上角 ★ 是自选与持仓里的名字（MU、GOOGL、AVGO、AAPL、TSLA、NVDA、BE）。点任意色块从底部弹出个股详情抽屉：代码加中文名、所属板块和板块内市值排名（第几/共几只）、特大号价格加当日涨跌额与涨跌幅、盘前价（有才显示）、公司简介段（价格下方、数据格上方：美股是 Yahoo 公司资料、A 股是东财 F10 公司简介，均为原文摘录，源里没有就不显示这一段；美股简介下方还有 Yahoo Finance 近期新闻标题 2–3 条，带日期与发布方，点开看原文，A 股该新闻源为空、只有简介）、日内分时图（白线、昨收虚线、右端现价 pill、下方成交量柱；图下方常驻 1 天→1 年各时段涨跌条，分时取不到时同一位置只显示这条涨跌条）、时段 pill 行、四列数据格（开盘价/日内最高/日内最低/成交量；市值/市盈率 TTM/市盈率 NTM/股息率；52 周区间条/净资产收益率/下次财报；52 周最高/52 周最低/每股收益 TTM/贝塔系数；平均成交量/市销率/市净率/指数权重——数据源没给的标「—」、不估算）、拉动指数百分点与领先/落后板块、距 52 周高点与均线位置、同板块相关股色块（点开切换详情）、「简介 · 行业 ›」（点它下钻到该股所在板块或行业）、股息块（近 12 个月每股股息与除息日，有才显示）。美股大票砖面用常见中文名（苹果、英伟达、亚马逊……），没有中文名的保留代码。小砖点不准时，在设置里选「放大/特大」把整面墙拉高，或先下钻再点。",
   },
   {
+    id: "samplesize",
+    group: "通用尺子",
+    name: "样本数与窗口怎么读",
+    plain: "百分位是把今天的值放进一段历史里排队：排在第几名，完全取决于这段历史有多长、里面有多少个点。窗口太短，百分位会被最近一段行情绑架——涨了两个月，什么都显得「历史高位」；窗口太长，又会把制度完全不同的年代混进来（比如零利率年代的收益率和今天比）。本站按日历窗口切分（近 1 年 / 2 年 / 5 年），周频、月频序列只数它自己的发布点，不按交易日硬切，所以月频指标近 2 年只有约 24 个点——百分位的分辨率粗，这是如实标注样本数的原因。",
+    read: "读百分位先看样本数：少于 30 个点时，百分位只能当方向参考，不能当精确刻度；样本跨过明显制度变化（加息周期、规则改版）时，把窗口缩短再看一遍，两版都极端才算真极端。卡片上「样本 N 点」就是这个意思——点数越少，结论越要留余地。",
+  },
+  {
+    id: "polbondspread",
+    group: "债券深钻",
+    name: "政金债利差：国开债比国债贵多少",
+    plain: "政策性金融债（国开、农发、进出口行）信用上接近国债，但不是国债：没有税收优惠、流动性略差，所以同期限收益率要比国债高一截，这截差就是政金债利差。利差走阔，通常是市场在为流动性付费——银行自营和理财赎回压力大时，先卖流动性好的政金债；利差收窄，则是配置盘在抢「准国债」资产。它是债市内部风险偏好的温度计，和信用利差（城投/公司债）分工不同：政金债利差看流动性，信用利差看信用。",
+    read: "看 10 年期国开债减 10 年期国债的利差水平与百分位：处在历史低位时，政金债的性价比被买没了，配置上不如直接国债；快速走阔往往和资金面紧张（回购利率冲高）同现，先查资金面再下结论。利差本身不预测方向，它告诉你市场正在为什么付费。",
+  },
+  {
+    id: "momentumcrash",
+    group: "微观 · 动量",
+    name: "动量崩溃：追涨策略最危险的时刻",
+    plain: "动量策略（买过去涨得好的、卖涨得差的）长期有效，但它有一种特定的死法：大跌之后市场突然反弹时，之前最抗跌的强势股涨不动，之前跌得最惨的弱势股暴力反抽，动量组合两头挨打，几天亏掉几个月的收益，这叫动量崩溃。2009 年 3 月和 2020 年 4 月都是教科书案例。崩溃几乎只发生在「大跌后的急反弹」里，普通震荡市里很少见。",
+    read: "用动量信号时给它加一道保险：市场处在长期均线下方且波动率（VIX）高位时，动量信号的仓位打折或暂停；反弹初期先看弱势股是否在领涨——是的话，动量读数暂时不可信。本站的动量类指标只标位置不下单，就是为了让你自己判断现在是不是崩溃窗口。",
+  },
+  {
+    id: "concentration",
+    group: "美股长史",
+    name: "指数集中度：前 10 大成分股绑架指数",
+    plain: "市值加权指数里，少数巨头可以占到三成以上权重。集中度高时，「买指数」其实是在买那几只股票，指数的涨跌和大多数成分股的涨跌可以完全脱节——指数创新高、八成股票在跌，这种年份在美股历史上出现过多次。集中度本身不是卖出信号（它可以在高位维持很多年），但它改变了指数的风险结构：几只股票的财报就能决定整个组合的月度盈亏。",
+    read: "组合页的广度卡给出标普 500 与沪深 300 的前 10 大权重合计：把它和「站上 200 日线占比」对照看——集中度高 + 广度差 = 指数靠少数票撑着，脆弱；集中度高 + 广度好 = 全面上涨，健康。集中度极端时，等权指数与市值指数的差距会拉大，分散要靠主动补小票或等权产品，而不是再加市值指数。",
+  },
+  {
+    id: "maalign",
+    group: "微观 · 趋势",
+    name: "均线排列：趋势确认的笨办法",
+    plain: "均线排列看的是短、中、长期均线的相对位置：短线在中线之上、中线在长线之上（多头排列），说明各个时间尺度的买方成本都在赚钱，趋势是顺的；反过来是空头排列。它的价值不在预测，而在确认和过滤：排列没形成之前，单根 K 线的突破多半是噪音；排列形成之后，逆势抄底就是在和所有时间尺度的成本线作对。代价是慢——排列确认时行情往往已走了一段。",
+    read: "本站标的卡给出 MA50/MA200 与年线偏离：现价、50 日、200 日三者的顺序就是最简排列。震荡市里排列会反复翻转，此时它只告诉你「没有趋势」，别硬用；趋势市里回踩中线不破是加仓参照，跌破长线且排列翻空是离场参照。均线是成本线，不是支撑保证，破位时它会从支撑变压力。",
+  },
+  {
+    id: "corrnotdiv",
+    group: "组合视角",
+    name: "相关性不是分散保证",
+    plain: "平时相关性低的资产，危机时常常一起跌：股债在通胀冲击下同跌（2022 年）、黄金在流动性危机初期被抛售换现金（2008、2020 年 3 月）。用平静期算出的相关性做分散，等于用晴天的数据买雨天的保险。相关性还会随宏观 regime 漂移：通缩预期下股债负相关（债是避险），通胀预期下正相关（债跟着股一起被杀估值）。",
+    read: "组合页的相关性卡要连着窗口一起读：近 1 年相关性只代表当前 regime。真分散看的是「危机时谁能涨」而不是平均相关性——现金和短债在几乎所有危机里都不跌，只是收益低。配置时先想清楚怕的是哪种危机（通缩、通胀、流动性），再选对冲资产，而不是堆低相关标签。",
+  },
+  {
+    id: "goldrealrate",
+    group: "黄金深钻",
+    name: "实际利率与央行购金：金价的两个锚",
+    plain: "黄金不生息，持有它的机会成本是实际利率（名义利率减通胀预期）：实际利率越低甚至为负，拿黄金「亏」得越少，金价越有支撑；实际利率冲高时，金价通常承压。这是 2013–2021 年金价最可靠的单变量解释。2022 年之后关系变松：各国央行（尤其新兴市场）为储备多元化持续大额购金，这部分买盘不看实际利率，给金价加了一个与金融市场脱钩的底座。",
+    read: "黄金页把 5 年/10 年实际利率、盈亏平衡通胀与央行购金放在一起，就是让你分清当前金价由哪个锚主导：实际利率下行驱动的涨势顺利率周期走；实际利率高位而金价不跌，说明央行买盘在托底，此时用旧模型做空黄金最危险。两个锚同向（实际利率降 + 央行续买）时趋势最稳。",
+  },
+  {
     id: "seedlib",
     group: "数据工程",
     name: "静态种子库 + 增量刷新（数据层架构）",
-    plain: "历史数据是不变的数据：1928 年的年度回报、十年前的日线收盘价，拉过一次就不会再变。为这种数据每次刷新都全量重拉，既慢又浪费，还容易因为某个源临时抖动把好好的历史库刷坏。专业做法是分两层：静态种子库——历史序列（日线、年度回报、CAPE 与估值历史、回撤名册、编年史数据集）第一次一次性拉满入库（主指数 10–20 年、其余 5 年起），之后只读库；增量刷新——每次刷新只从库里每条序列的最后日期往前重叠一小段（约两周，季频序列放宽到一年多）取尾巴，追加新点、顺带修正源站的复权与修订，历史段一个点都不碰。全量重拉只保留为手动「全量重建」兜底（刷新面板里，二次确认）。编年史数据集走同一思路：来源站点的 manifest 给每个数据集发布了内容哈希，哈希没变就连文件都不下载。云图快照、大事日历这类「当期状态」不是历史序列，仍按原来的分块刷新整表替换。",
-    read: "验证方式看刷新日志：每块都会写明本次「追加多少点 · 重叠复核多少点（其中数值变化多少点）· 历史跳过多少点」——重叠段每次都会重取复核，但只有数值真的变了才计入「数值变化」，原值重写不算修正；第二次刷新时追加应接近于零、跳过应接近全量——如果不是，就是增量没生效。总览底部的「数据覆盖」表列出每条序列的起止日期与点数，种子是否完整一眼可见。某个源失败时，该块旧数据完整保留、只标失败原因，静态库不会因为一次失败缩水。",
+    plain: "历史数据是不变的数据：1928 年的年度回报、十年前的日线收盘价，拉过一次就不会再变。为这种数据每次刷新都全量重拉，既慢又浪费，还容易因为某个源临时抖动把好好的历史库刷坏。专业做法是分两层：静态种子库——历史序列（日线、年度回报、CAPE 与估值历史、回撤名册、编年史数据集）第一次一次性拉满入库（主指数 10–20 年、其余 5 年起），之后只读库；增量刷新——每次刷新只从库里每条序列的最后日期往前重叠一小段（约两周，季频序列放宽到一年多）取尾巴，追加新点、顺带修正源站的复权与修订，历史段一个点都不碰。数据由服务端定时增量更新。编年史数据集走同一思路：来源站点的 manifest 给每个数据集发布了内容哈希，哈希没变就连文件都不下载。云图快照、大事日历这类「当期状态」不是历史序列，仍按分块整表替换。",
+    read: "验证方式看更新记录：每块都会写明本次「追加多少点 · 重叠复核多少点（其中数值变化多少点）· 历史跳过多少点」——重叠段每次都会重取复核，但只有数值真的变了才计入「数值变化」，原值重写不算修正；第二次更新时追加应接近于零、跳过应接近全量——如果不是，就是增量没生效。总览底部的「数据覆盖」表列出每条序列的起止日期与点数，种子是否完整一眼可见。某个源失败时，该块旧数据完整保留、只标失败原因，静态库不会因为一次失败缩水。",
   },
   {
     id: "chronicle",
@@ -328,49 +391,49 @@ const METHODS: Method[] = [
   },
   {
     id: "realrate",
-    group: "华尔街深钻",
+    group: "华尔街",
     name: "实际利率与利率路径",
     plain: "名义利率是“标价”，实际利率是标价减去通胀——真正决定钱往哪流的是实际利率。美联储的利率路径有两种看法：点阵图是委员们每季度画一次的“官方预期”，2 年美债收益率是市场每天投票的“实时预期”。点阵图没有免费的程序化数据序列，所以本台用联邦基金有效利率（已经发生的路径）+ 2 年收益率（市场定价的未来路径）跟踪它，两者之差就是市场押注的降息/加息空间。",
     read: "2 年收益率明显低于政策利率 = 市场在押降息（历史上衰退前常见）；两者贴合 = 市场认同美联储“按兵不动”。实际利率（10 年 TIPS）冲高时，黄金和长久期成长股同时承压。",
   },
   {
     id: "breakeven",
-    group: "华尔街深钻",
+    group: "华尔街",
     name: "通胀预期（盈亏平衡通胀）",
     plain: "市场上有一对双胞胎债券：普通国债和通胀保值国债（TIPS）。两者收益率之差，就是投资者用真金白银押注的“未来平均通胀”。它不是调查问卷，是带钱投票的结果，美联储开会前必看。",
     read: "10 年盈亏平衡通胀在 2% 附近 = 预期被锚住；冲过 2.6% = 市场开始不信美联储能压住通胀，鹰派风险上升；跌破 1.8% = 市场在担心需求衰退。",
   },
   {
     id: "creditoas",
-    group: "华尔街深钻",
+    group: "华尔街",
     name: "信用利差 OAS（HY / IG）",
     plain: "公司发债要比国债多付利息，多出的部分就是信用利差。高收益（垃圾）债的利差（HY OAS）是华尔街最灵敏的风险胃口计：投资者一害怕，先卖垃圾债，利差立刻走阔，经常比股市早几天到几周反应。投资级（IG）利差更稳，它大动说明恐慌在蔓延到优质资产。",
     read: "HY 利差 <3% = 市场亢奋、补偿薄；3–5% 正常；5–8% 压力；>8% 危机（2008 年曾达 20%）。看百分位比看绝对值更准：利差从极低百分位开始走阔，往往是风险资产见顶的先兆。",
   },
   {
     id: "termpremium",
-    group: "华尔街深钻",
+    group: "华尔街",
     name: "期限溢价",
     plain: "把钱借出去 10 年，中途不能反悔，市场要求为此多付一点“后悔费”，这就是期限溢价。它藏在长债收益率里：长端收益率 = 未来短利率预期 + 期限溢价。前者听美联储的，后者听财政赤字和长债供给的。",
     read: "期限溢价转正并走高（近年趋势）= 长债收益率易上难下，TLT 这类长久期资产要留更厚的安全垫；期限溢价深负 = 长债被抢购，追长的性价比差。",
   },
   {
     id: "vixterm",
-    group: "华尔街深钻",
+    group: "华尔街",
     name: "VIX 期限结构",
     plain: "VIX 不止一个数：有 9 天的、1 个月的、3 个月的。平静时远期的更贵（为更远的不确定性付费），这叫正向结构；恐慌来临时大家只抢眼前的保险，近端冲得比远端还高，结构“倒挂”——这是市场压力的确认信号，比 VIX 绝对值更可靠。",
     read: "本台看 VIX − VIX3M：<0 正常；>0 倒挂（压力事件进行中）；从倒挂回到 0 以下，常是恐慌退潮、市场开始修复的早期信号。",
   },
   {
     id: "sentiment",
-    group: "华尔街深钻",
+    group: "华尔街",
     name: "情绪指标（信心与金融条件）",
     plain: "情绪是“大家觉得怎么样”，不是“经济实际怎么样”。密歇根消费者信心问的是感受，芝加哥联储金融条件指数（NFCI）量的是钱松钱紧的体感。情绪极端时往往反着看：信心跌到历史冰点，股市反而常在附近见底。",
     read: "NFCI >0 = 条件偏紧（逆风），<0 = 宽松（顺风）。情绪指标适合看极端百分位，不适合看日常波动。期权 put/call 比本质也是情绪指标，但 CBOE 的历史序列接口对程序抓取不开放，本台如实缺位，用 VIX 期限结构和 HY 利差替代观察同一件事。",
   },
   {
     id: "earnings",
-    group: "华尔街深钻",
+    group: "华尔街",
     name: "企业盈利与回购",
     plain: "股价长期 = 盈利 × 估值。盈利看 BEA 的全美企业利润（季频，最权威的总口径）和财报季里公司的指引；回购是美股过去十年最大的“买家”——公司自己回购股票推高每股收益。回购没有免费的程序化序列，本台用企业利润（能不能赚）+ 金融条件（借钱贵不贵）间接判断回购的持续性。",
     read: "企业利润创新高 + 金融条件宽松 = 盈利与回购双顺风；利润连续两季下滑 = 盈利衰退，估值再便宜也要防“越跌越贵”（分母在变小）。",
@@ -412,7 +475,7 @@ const METHODS: Method[] = [
   },
   {
     id: "seasonality",
-    group: "华尔街深钻",
+    group: "华尔街",
     name: "季节性（月份效应）",
     plain: "把每个日历月在历史上的平均涨跌和胜率排出来，就是季节性。美股有“5 月卖出”（Sell in May）的老说法，A 股有春季躁动。季节性是统计倾向不是规律：样本年份越少越不可信，本台每格都标注了样本年数。",
     read: "季节性只做辅助：当季节性顺风 + 价格位置偏低（回撤较深） + 趋势向上三者同向时，胜率才真的高一截；单靠“这个月历史上爱涨”下单，等于拿平均数赌运气。",
@@ -461,24 +524,61 @@ const METHOD_BY_ID = new Map(METHODS.map((m) => [m.id, m]));
 // ---------------------------------------------------------------------------
 
 
+function arrow(v: number | null | undefined): string {
+  // NaN must not fall through to ▼ (it is neither >0 nor ===0).
+  return v == null || !Number.isFinite(v) || v === 0 ? "" : v > 0 ? "▲ " : "▼ ";
+}
+
 function moveColor(v: number): string {
+  if (!Number.isFinite(v) || v === 0) return "text-[var(--dim)]";
   if (v > 0) return "text-[var(--up)]";
   if (v < 0) return "text-[var(--down)]";
   return "text-[var(--dim)]";
 }
 
-function PctBar({ percentile, height = "h-2", invert = false, ariaRound1 = false }: { percentile: number; height?: string; invert?: boolean; ariaRound1?: boolean }) {
+// ---- v2.3 shared helpers -------------------------------------------------
+/** Whole days between a YYYY-MM-DD data date and today (Beijing). */
+function staleDays(dateStr: string | null | undefined): number | null {
+  if (!dateStr) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr);
+  if (!m) return null;
+  const todayBj = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
+  const diff = Math.round((Date.parse(`${todayBj}T00:00:00Z`) - Date.parse(`${m[1]}-${m[2]}-${m[3]}T00:00:00Z`)) / 86_400_000);
+  return Number.isFinite(diff) ? diff : null;
+}
+/** Amber lag badge: daily data older than ~3 trading days (5 calendar days) (item 13). */
+function StaleBadge({ date, threshold = 5 }: { date: string | null | undefined; threshold?: number }) {
+  const d = staleDays(date);
+  if (d == null || d <= threshold) return null;
+  return <span className="stale-badge" title={`数据日期 ${date}`}>已滞后 {d} 天</span>;
+}
+/** One signal-count wording everywhere (item 4): live = non-missing. */
+function signalCountText(signals: Dashboard["signals"]): string {
+  const live = signals.filter((x) => !x.missing).length;
+  return `共 ${signals.length} 条 · 有效 ${live} · 未到 ${signals.length - live}`;
+}
+/** Optional server-side data-quality note (item 6); absent = silent. */
+function dataNoteOf(inst: Instrument): string | null {
+  const x = inst as Instrument & { dataNote?: unknown; quality?: unknown };
+  const v = typeof x.dataNote === "string" && x.dataNote ? x.dataNote : typeof x.quality === "string" && x.quality ? x.quality : null;
+  return v;
+}
+
+function PctBar({ percentile, height = "h-2", invert: _invert = false, ariaRound1 = false, hatched = false }: { percentile: number; height?: string; invert?: boolean; ariaRound1?: boolean; hatched?: boolean }) {
   // ariaRound1 (r6 O2): the aria-label rounds to 1 decimal while the
   // bar geometry keeps the full-precision value — used by the two
   // call sites whose visible text is already rounded (52-week
   // position, market breadth). Other call sites keep the raw label.
-  const ariaPct = ariaRound1 ? Math.round(percentile * 10) / 10 : percentile;
+  const safe = Number.isFinite(percentile) ? percentile : 0;
+  const ariaPct = ariaRound1 ? Math.round(safe * 10) / 10 : safe;
+  const clamped = Math.min(100, Math.max(0, safe));
   return (
+    <div>
     <div className={`relative w-full overflow-hidden rounded-full bg-[var(--border)] ${height}`} role="img" aria-label={`历史百分位 ${ariaPct}`}>
       <div
         className="absolute inset-y-0 left-0 rounded-full"
         style={{
-          width: `${Math.min(100, Math.max(0, percentile))}%`,
+          width: `${clamped}%`,
           // All percentile bars use the same coloured gradient
           // (user directive 2026-11-20; the old gray single-colour bar
           // for position-only readouts is retired). For price percentiles
@@ -488,15 +588,21 @@ function PctBar({ percentile, height = "h-2", invert = false, ariaRound1 = false
           // come from PE / yield percentiles only. invert (yields /
           // spreads): the gradient reverses with the valuation lens —
           // the low end is the expensive (red) end.
-          background: invert
-            ? "linear-gradient(90deg, var(--up), var(--gold) 50%, var(--down))"
-            : "linear-gradient(90deg, var(--down), var(--gold) 50%, var(--up))",
+          // v2.8: one direction everywhere — left = low, right = high.
+          // invert only changes the judgement gloss, never the geometry.
+          background: "linear-gradient(90deg, var(--down), var(--gold) 50%, var(--up))",
         }}
       />
+      {hatched ? <div aria-hidden className="pct-hatched absolute inset-0" /> : null}
+      {/* 50 tick inside the track + current-position cursor */}
+      <div aria-hidden className="absolute inset-y-0 w-px bg-[var(--bg)]/70" style={{ left: "50%" }} />
       <div
-        className="absolute inset-y-0 w-[2px] bg-[var(--text)]"
-        style={{ left: `calc(${Math.min(100, Math.max(0, percentile))}% - 1px)` }}
+        aria-hidden
+        className="absolute inset-y-0 w-[3px] rounded bg-[var(--text)] shadow-[0_0_0_1px_var(--bg)]"
+        style={{ left: `calc(${clamped}% - 1.5px)` }}
       />
+    </div>
+    <div aria-hidden className="pct-ticks"><span>0</span><span>50</span><span>100</span></div>
     </div>
   );
 }
@@ -518,13 +624,15 @@ function PctBar({ percentile, height = "h-2", invert = false, ariaRound1 = false
 //   · plain lens (invert = false): funding / policy rates read as the
 //     cost of money itself (low rate = money cheap).
 // Extremes are the stronger shade.
-function LabelChip({ label, invert = false }: { label: string; invert?: boolean }) {
+function LabelChip({ label, invert = false, big = false }: { label: string; invert?: boolean; big?: boolean }) {
+  // v2.8: red/green reserved for price moves; position judgement uses
+  // blue (low) / amber (high) badges.
   const lowCls = label.includes("极端")
-    ? "bg-[var(--down)]/20 font-semibold text-[var(--down)]"
-    : "bg-[var(--down)]/10 text-[var(--down)]";
+    ? "bg-[var(--accent)]/25 font-semibold text-[var(--accent-text)]"
+    : "bg-[var(--accent)]/12 text-[var(--accent-text)]";
   const highCls = label.includes("极端")
-    ? "bg-[var(--up)]/20 font-semibold text-[var(--up)]"
-    : "bg-[var(--up)]/10 text-[var(--up)]";
+    ? "bg-[var(--gold)]/30 font-semibold text-[var(--gold)]"
+    : "bg-[var(--gold)]/15 text-[var(--gold)]";
   const cls = label.includes("偏低")
     ? invert
       ? highCls
@@ -538,7 +646,7 @@ function LabelChip({ label, invert = false }: { label: string; invert?: boolean 
   // row this chip sits in runs out of room and, without these, the label
   // wraps one character per line （中性 → 中 / 性）. The chip now keeps
   // its full width and the row wraps around it instead.
-  return <span className={`inline-block shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${cls}`}>{label}</span>;
+  return <span title={label} className={`inline-block max-w-full shrink-0 overflow-hidden text-ellipsis whitespace-nowrap align-bottom rounded-md ${big ? "px-2.5 py-1 text-sm font-semibold" : "px-2 py-0.5 text-xs font-medium"} ${cls}`}>{label}</span>;
 }
 
 // Valuation gloss for text-only percentile readouts (the yield table has
@@ -556,14 +664,14 @@ function StatsGrid({ stats, unit, decimals, charted = false, positionOnly = fals
   const winLabel = useWindowLabel();
   const cell = (label: string, value: string, sub?: string) => (
     <div className="min-w-0">
-      <div className="text-[11px] text-[var(--dim)]">{label}</div>
+      <div className="text-xs text-[var(--dim)]">{label}</div>
       <div className="truncate text-sm font-medium text-[var(--text)]">{value}</div>
-      {sub ? <div className="truncate text-[11px] text-[var(--dim)]">{sub}</div> : null}
+      <div className="h-4 truncate text-xs leading-4 text-[var(--dim)]">{sub ?? ""}</div>
     </div>
   );
   return (
     <div>
-      <div className="mb-1.5 flex flex-wrap items-center gap-2">
+      <div className="pct-head mb-1.5 flex items-center gap-2">
         {/* U-P2-1: 「与图表同窗口」 only when the card actually renders a
             chart above this grid (IndicatorCard shows its MiniChart only
             when it has ≥2 points); a chartless card says plainly that
@@ -575,11 +683,17 @@ function StatsGrid({ stats, unit, decimals, charted = false, positionOnly = fals
             the chip / bar use the coloured position scale (green =
             position low, red = position high), never a cheap /
             expensive reading. */}
-        <span className="text-xs text-[var(--dim)]">{positionOnly ? "价格历史百分位" : "历史百分位"}（{winLabel} · {stats.count} 个交易日{charted ? "，与图表同窗口" : "，百分位按当前统计窗口计算"}）{positionOnly ? " · 只标位置" : ""}</span>
-        <span className="text-sm font-semibold text-[var(--text)]">{stats.percentile}</span>
+        <span className="text-xs text-[var(--dim)]" title={`${winLabel} · 样本 ${stats.count} 个数据点${charted ? "，与图表同窗口" : "，百分位按当前统计窗口计算"}${positionOnly ? " · 只标位置" : ""}`}>{positionOnly ? "价格百分位" : "历史百分位"}（{winLabel} · 样本 {stats.count} 点）</span>
+        <span className="text-sm font-semibold text-[var(--text)]">{pctile(stats.percentile)}</span>
         <LabelChip label={stats.label} invert={stats.invert} />
       </div>
       <PctBar percentile={stats.percentile} invert={stats.invert} />
+      <p className="mt-0.5 line-clamp-2 min-h-[30px] text-xs leading-snug text-[var(--dim)]" title="分档：≤25 偏低 · 25–75 中性 · ≥75 偏高（极端 ≤5 / ≥95）；条色只表位置、徽章表判断。">
+        分档：≤25 偏低 · 25–75 中性 · ≥75 偏高（极端 ≤5 / ≥95）；条色只表位置、徽章表判断。
+        {Math.abs(stats.percentile - 75) <= 0.5 || Math.abs(stats.percentile - 25) <= 0.5
+          ? " 当前值在分档边界 ±0.5 内，属临界，标签翻转不代表状态突变。"
+          : ""}
+      </p>
       <div className="mt-2 grid grid-cols-3 gap-2">
         {cell("历史中位数", `${fmt(stats.median, decimals)}${unit}`)}
         {cell("历史最低", `${fmt(stats.min, decimals)}${unit}`, stats.minDate)}
@@ -603,6 +717,7 @@ function StatsGrid({ stats, unit, decimals, charted = false, positionOnly = fals
 // ---------------------------------------------------------------------------
 
 function trimNum(v: number): string {
+  if (!Number.isFinite(v)) return "—";
   return v.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
@@ -697,8 +812,16 @@ function SvgLineChart({
   hLines,
   domain,
   bands,
+  xValues,
+  breakOnNull = false,
+  showAllLabels = false,
 }: {
   labels: string[];
+  /** Numeric x positions (e.g. log tenor years); default = index. */
+  xValues?: number[];
+  /** Break the line at nulls instead of bridging across them. */
+  breakOnNull?: boolean;
+  showAllLabels?: boolean;
   series: SvgSeries[];
   height: number;
   yFormat?: (v: number) => string;
@@ -739,25 +862,37 @@ function SvgLineChart({
   }
   const fmtY = yFormat ?? trimNum;
   const fmtV = valueFormat ?? trimNum;
-  const L = 52;
+  // v2.7: left margin sized to the widest y tick label (long unit
+  // labels like 12,345亿元 were clipped at the card edge).
+  const ticksPre = niceTicks(lo, hi);
+  const yLabelW = Math.max(...ticksPre.map((tv) => [...fmtY(tv)].reduce((a, ch) => a + (ch.charCodeAt(0) > 255 ? 12 : 7), 0)));
+  const L = Math.min(96, Math.max(44, yLabelW + 12));
   const R = 6;
   const T = 4;
   const B = 16;
   const plotW = Math.max(10, w - L - R);
   const plotH = Math.max(10, height - T - B);
-  const xAt = (i: number) => L + (plotW * i) / (n - 1);
+  const xv = xValues && xValues.length === n ? xValues : labels.map((_, i) => i);
+  const xLo = Math.min(...xv);
+  const xHi = Math.max(...xv);
+  const xAt = (i: number) => L + (plotW * ((xv[i] ?? i) - xLo)) / Math.max(1e-9, xHi - xLo);
   const yAt = (v: number) => T + plotH * (1 - (v - lo) / (hi - lo));
-  const ticks = niceTicks(lo, hi);
-  const labelStep = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 80))));
+  const ticks = ticksPre;
+  const labelStep = showAllLabels ? 1 : Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 96))));
   const xIdx: number[] = [];
   for (let i = 0; i < n; i += labelStep) xIdx.push(i);
-  if (xIdx[xIdx.length - 1] !== n - 1) xIdx.push(n - 1);
+  if (xIdx[xIdx.length - 1] !== n - 1) {
+    // v2.6: drop a penultimate label that would crowd the final one.
+    if (xIdx.length > 1 && xAt(n - 1) - xAt(xIdx[xIdx.length - 1]!) < 72) xIdx.pop();
+    xIdx.push(n - 1);
+  }
   const onPointer = (e: ReactPointerEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
     const px = ((e.clientX - rect.left) / rect.width) * w;
-    const i = Math.round(((px - L) / plotW) * (n - 1));
-    setHover(Math.max(0, Math.min(n - 1, i)));
+    let i = 0;
+    for (let k = 1; k < n; k++) if (Math.abs(xAt(k) - px) < Math.abs(xAt(i) - px)) i = k;
+    setHover(i);
   };
   const hoverRows =
     hover != null
@@ -795,8 +930,8 @@ function SvgLineChart({
             })}
             {ticks.map((tv) => (
               <g key={tv}>
-                <line x1={L} x2={L + plotW} y1={yAt(tv)} y2={yAt(tv)} stroke="var(--border)" strokeDasharray="3 3" strokeWidth={1} />
-                <text x={L - 6} y={yAt(tv) + 3} textAnchor="end" fontSize={10} fill="var(--dim)">
+                <line x1={L} x2={L + plotW} y1={yAt(tv)} y2={yAt(tv)} stroke="var(--border)" strokeDasharray="3 3" strokeWidth={1} strokeOpacity={0.55} />
+                <text x={L - 6} y={yAt(tv) + 3} textAnchor="end" fontSize={12} fill="var(--dim)">
                   {fmtY(tv)}
                 </text>
               </g>
@@ -806,7 +941,7 @@ function SvgLineChart({
               .map((hl) => (
                 <g key={hl.v}>
                   <line x1={L} x2={L + plotW} y1={yAt(hl.v)} y2={yAt(hl.v)} stroke={hl.color ?? "var(--gold)"} strokeDasharray="6 3" strokeWidth={1.2} strokeOpacity={0.85} />
-                  <text x={L + plotW - 2} y={yAt(hl.v) - 4} textAnchor="end" fontSize={10} fill={hl.color ?? "var(--gold)"}>
+                  <text x={L + plotW - 2} y={yAt(hl.v) - 4} textAnchor="end" fontSize={12} fill={hl.color ?? "var(--gold)"}>
                     {hl.label}
                   </text>
                 </g>
@@ -817,22 +952,34 @@ function SvgLineChart({
                 x={xAt(i)}
                 y={height - 3}
                 textAnchor={i === 0 ? "start" : i === n - 1 ? "end" : "middle"}
-                fontSize={10}
+                fontSize={12}
                 fill="var(--dim)"
               >
                 {labels[i]}
               </text>
             ))}
             {series.map((s, si) => {
-              const pts: { x: number; y: number }[] = [];
+              // Segments split at nulls when breakOnNull (yield curve:
+              // a missing tenor must not be bridged); otherwise one run.
+              const segs: { x: number; y: number }[][] = [];
+              let cur: { x: number; y: number }[] = [];
               s.values.forEach((v, i) => {
-                if (v != null && Number.isFinite(v)) pts.push({ x: xAt(i), y: yAt(v) });
+                if (v != null && Number.isFinite(v)) cur.push({ x: xAt(i), y: yAt(v) });
+                else if (breakOnNull && cur.length) { segs.push(cur); cur = []; }
               });
+              if (cur.length) segs.push(cur);
+              const pts = segs.flat();
+              const area = series.length === 1 && pts.length > 1
+                ? `${monotonePath(pts)} L ${pts[pts.length - 1]!.x} ${T + plotH} L ${pts[0]!.x} ${T + plotH} Z`
+                : null;
               return (
                 <g key={si}>
-                  <path d={monotonePath(pts)} fill="none" stroke={s.color} strokeWidth={1.6} />
+                  {area ? <path d={area} fill={s.color} opacity={0.08} stroke="none" /> : null}
+                  {segs.map((seg, gi) => (
+                    <path key={gi} d={monotonePath(seg)} fill="none" stroke={s.color} strokeWidth={1.8} strokeLinejoin="round" strokeLinecap="round" />
+                  ))}
                   {s.dot
-                    ? pts.map((p, pi) => <circle key={pi} cx={p.x} cy={p.y} r={2.5} fill={s.color} />)
+                    ? pts.map((p, pi) => <circle key={pi} cx={p.x} cy={p.y} r={3} fill={s.color} stroke="var(--surface)" strokeWidth={1} />)
                     : null}
                 </g>
               );
@@ -848,7 +995,7 @@ function SvgLineChart({
           </svg>
           {hover != null && hoverRows.length > 0 ? (
             <div
-              className="pointer-events-none absolute top-1 z-10 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs shadow-[var(--shadow-card)]"
+              className="pointer-events-none absolute top-1 z-10 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs shadow-[var(--shadow-card)]"
               style={{ left: Math.max(0, Math.min(w - 150, xAt(hover) + 10)) }}
             >
               <div className="text-[var(--dim)]">{labels[hover]}</div>
@@ -869,27 +1016,46 @@ function SvgLineChart({
   );
 }
 
-function MiniChart({ data, color }: { data: { d: string; v: number }[]; color: string }) {
+function MiniChart({ data, color, unit }: { data: { d: string; v: number }[]; color: string; unit?: string }) {
   if (data.length < 2) return null;
   return (
-    <div className="h-[120px] w-full" aria-hidden>
-      <SvgLineChart labels={data.map((p) => p.d)} series={[{ color, values: data.map((p) => p.v) }]} height={120} />
+    <div className="chart-frame fade-in w-full" aria-hidden>
+      <SvgLineChart
+        labels={data.map((p) => p.d)}
+        series={[{ color, values: data.map((p) => p.v) }]}
+        height={190}
+        yFormat={unit ? (v) => `${trimNum(v)}${unit}` : undefined}
+        valueFormat={unit ? (v) => `${fmt(v, 2)}${unit}` : undefined}
+      />
     </div>
   );
 }
 
 /** 收益率曲线形状（中国 vs 美国）：分类轴（期限）双线图，与 MiniChart
  *  同一套 SVG 渲染；美国缺失的期限断开（只连已有期限的点）。 */
+function tenorYears(tenor: string): number {
+  const m = /([\d.]+)\s*(年|月|天|日)/.exec(tenor);
+  if (!m) return NaN;
+  const v = Number(m[1]);
+  return m[2] === "年" ? v : m[2] === "月" ? v / 12 : v / 365;
+}
 function CurveChart({ curve }: { curve: { tenor: string; cn: number; us: number | null }[] }) {
+  // v2.3 item 3: x positioned by log tenor-years so CN/US same-tenor
+  // points align vertically; missing tenors break the line.
+  const years = curve.map((c) => tenorYears(c.tenor));
+  const xValues = years.map((y, i) => (Number.isFinite(y) && y > 0 ? Math.log10(y) : i));
   return (
-    <div className="h-[160px] w-full" aria-hidden>
+    <div className="chart-frame fade-in w-full" aria-hidden>
       <SvgLineChart
         labels={curve.map((c) => c.tenor)}
+        xValues={xValues}
+        breakOnNull
+        showAllLabels
         series={[
           { name: "中国", color: "var(--up)", dot: true, values: curve.map((c) => c.cn) },
           { name: "美国", color: "var(--gold)", dot: true, values: curve.map((c) => c.us) },
         ]}
-        height={160}
+        height={190}
         yFormat={(v) => `${trimNum(v)}%`}
         valueFormat={(v) => `${fmt(v, 2)}%`}
       />
@@ -901,44 +1067,52 @@ function CurveChart({ curve }: { curve: { tenor: string; cn: number; us: number 
 // Cards
 // ---------------------------------------------------------------------------
 
-function IndicatorCard({ ind, goMethod }: { ind: Indicator; goMethod: (id: string) => void }) {
+function IndicatorCard({ ind, goMethod, fillChart = false }: { ind: Indicator; goMethod: (id: string) => void; fillChart?: boolean }) {
   const method = METHOD_BY_ID.get(ind.method);
   const winLabel = useWindowLabel();
   const chart = ind.chart ?? [];
   return (
-    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <div className="text-sm font-medium text-[var(--text)]">{ind.name}</div>
-        <div className="text-xs text-[var(--dim)]">{ind.date}</div>
+    <div className="flex h-full min-w-0 flex-col overflow-hidden rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+      {/* v2.6 fixed skeleton: title / value / change+badge rows all
+          fixed height, value left + badge right on every card, so a
+          wrapping date or badge never shifts the main value. */}
+      <div className="flex h-5 items-baseline justify-between gap-2">
+        <div className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--text)]" title={ind.name}>{ind.name}</div>
+        <div className="flex max-w-[52%] shrink-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-xs tabular-nums text-[var(--dim)]" title={`最新交易日 ${ind.date}`}>{ind.date.slice(5)}<StaleBadge date={ind.date} /></div>
       </div>
-      <div className="mt-1 flex flex-wrap items-baseline gap-2">
-        <span className="font-serif-sc text-2xl font-bold text-[var(--text)]">
+      <div className="mt-1 flex h-[30px] items-baseline">
+        <span className="font-serif-sc text-2xl font-bold leading-none text-[var(--text)]">
           {fmt(ind.value, ind.decimals)}
           <span className="ml-0.5 text-sm font-normal text-[var(--dim)]">{ind.unit}</span>
         </span>
-        {ind.change != null && (
-          <span className={`text-xs ${moveColor(ind.change)}`}>
-            较昨日 {signed(ind.change, ind.decimals)}
-            {ind.unit}
-          </span>
-        )}
-        <span className="rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--text)]">{ind.state}</span>
+      </div>
+      <div className="mt-1 flex h-6 items-center justify-between gap-2">
+        <span title={ind.change != null ? `较上一交易日 ${signed(ind.change, ind.decimals)}${ind.unit}` : undefined} className={`min-w-0 flex-1 truncate text-xs ${ind.change != null ? moveColor(ind.change) : "text-[var(--dim)]"}`}>
+          {ind.change != null ? `较上日 ${signed(ind.change, ind.decimals)}${ind.unit}` : ""}
+        </span>
+        <span title={ind.state} className="max-w-[58%] shrink-0 overflow-hidden text-ellipsis whitespace-nowrap rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--text)]">{ind.state}</span>
       </div>
       {chart.length >= 2 ? (
         <div className="mt-3">
-          <MiniChart data={chart} color="var(--accent)" />
-          <div className="mt-1 text-[11px] text-[var(--dim)]">
-            {winLabel}走势 · {chart[0]?.d} 至 {chart[chart.length - 1]?.d} · {chart.length} 个数据点（与下方百分位同窗口）
+          <MiniChart data={chart} color="var(--accent)" unit={ind.unit} />
+          <div className="chart-caption mt-1 text-xs text-[var(--dim)]" title={ind.windowLabel || `${winLabel}走势`}>
+            {ind.windowLabel ? `${ind.windowLabel}（与下方百分位同窗口）` : `${winLabel}走势 · ${chart[0]?.d} 至 ${chart[chart.length - 1]?.d} · ${chart.length} 个数据点（与下方百分位同窗口）`}
           </div>
+        </div>
+      ) : fillChart ? (
+        <div className="mt-3" aria-hidden>
+          <div className="chart-frame flex w-full items-center justify-center rounded-[var(--radius)] border border-[var(--border)] text-xs text-[var(--dim)]">该指标无走势序列 · 看下方百分位</div>
+          <div className="chart-caption mt-1 text-xs text-[var(--dim)]">走势序列暂缺 · 百分位见下方</div>
         </div>
       ) : null}
       {ind.stats ? (
-        <div className="mt-3 border-t border-[var(--border)] pt-3">
+        <div className="mt-auto border-t border-[var(--border)] pt-3">
+          <div className="h-3" />
           <StatsGrid stats={ind.stats} unit={ind.unit} decimals={ind.decimals} charted={chart.length >= 2} />
         </div>
       ) : null}
       {method ? (
-        <button type="button" onClick={() => goMethod(method.id)} className="mt-1 py-1 text-left text-xs text-[var(--accent)]">
+        <button type="button" onClick={() => goMethod(method.id)} className={`${ind.stats ? "mt-1" : "mt-auto pt-2"} py-1 text-left text-xs text-[var(--accent-text)]`}>
           方法讲解：{method.name} →
         </button>
       ) : null}
@@ -955,18 +1129,18 @@ function CdbGovSpreadCard({ block, goMethod }: { block: NonNullable<Dashboard["c
   const change = block.prevBp != null ? Math.round((block.valueBp - block.prevBp) * 10) / 10 : null;
   const cell = (label: string, value: string, sub?: string) => (
     <div className="min-w-0">
-      <div className="text-[11px] text-[var(--dim)]">{label}</div>
+      <div className="text-xs text-[var(--dim)]">{label}</div>
       <div className="truncate text-sm font-medium text-[var(--text)]">{value}</div>
-      {sub ? <div className="truncate text-[11px] text-[var(--dim)]">{sub}</div> : null}
+      <div className="h-4 truncate text-xs leading-4 text-[var(--dim)]">{sub ?? ""}</div>
     </div>
   );
   return (
-    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div className="text-sm font-medium text-[var(--text)]">国开债 − 国债 10Y 利差（月末）</div>
         <div className="text-xs text-[var(--dim)]">{block.date}</div>
       </div>
-      <div className="mt-1 flex flex-wrap items-baseline gap-2">
+      <div className="mt-1 flex h-[30px] items-baseline gap-2 overflow-hidden whitespace-nowrap">
         <span className="font-serif-sc text-2xl font-bold text-[var(--text)]">
           {fmt(block.valueBp, 1)}
           <span className="ml-0.5 text-sm font-normal text-[var(--dim)]">bp</span>
@@ -979,16 +1153,16 @@ function CdbGovSpreadCard({ block, goMethod }: { block: NonNullable<Dashboard["c
       {chart.length >= 2 ? (
         <div className="mt-3">
           <MiniChart data={chart} color="var(--accent)" />
-          <div className="mt-1 text-[11px] text-[var(--dim)]">
+          <div className="chart-caption mt-1 text-xs text-[var(--dim)]" title={`月度利差走势（月末值）· ${chart[0]?.d} 至 ${chart[chart.length - 1]?.d} · ${chart.length} 个月末点（与下方百分位同一样本）`}>
             月度利差走势（月末值）· {chart[0]?.d} 至 {chart[chart.length - 1]?.d} · {chart.length} 个月末点（与下方百分位同一样本）
           </div>
         </div>
       ) : null}
       {stats ? (
         <div className="mt-3 border-t border-[var(--border)] pt-3">
-          <div className="mb-1.5 flex flex-wrap items-center gap-2">
+          <div className="pct-head mb-1.5 flex items-center gap-2">
             <span className="text-xs text-[var(--dim)]">历史百分位（月末点全样本 · {stats.count} 个月）</span>
-            <span className="text-sm font-semibold text-[var(--text)]">{stats.percentile}</span>
+            <span className="text-sm font-semibold text-[var(--text)]">{pctile(stats.percentile)}</span>
             <LabelChip label={stats.label} invert={stats.invert} />
           </div>
           <PctBar percentile={stats.percentile} invert={stats.invert} />
@@ -1000,9 +1174,9 @@ function CdbGovSpreadCard({ block, goMethod }: { block: NonNullable<Dashboard["c
         </div>
       ) : null}
       <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
-        数据来源：中债收益率曲线（中央国债登记结算公司，yield.chinabond.com.cn）——中债国开债收益率曲线与中债国债收益率曲线的 10 年期，取每月最后一个发布日（当月为最新发布日）；随手动刷新（收益率分块）更新。
+        数据来源：中债收益率曲线（中央国债登记结算公司，yield.chinabond.com.cn）——中债国开债收益率曲线与中债国债收益率曲线的 10 年期，取每月最后一个发布日（当月为最新发布日）。
       </p>
-      <button type="button" onClick={() => goMethod("policybond")} className="mt-1 py-1 text-left text-xs text-[var(--accent)]">
+      <button type="button" onClick={() => goMethod("policybond")} className="mt-1 py-1 text-left text-xs text-[var(--accent-text)]">
         方法讲解：国开债与政策性金融债 →
       </button>
     </div>
@@ -1046,13 +1220,13 @@ function NetBars({ data, height = 110 }: { data: { d: string; v: number }[]; hei
             onPointerDown={onPointer}
             onPointerLeave={() => setHover(null)}
           >
-            <text x={L - 6} y={T + 8} textAnchor="end" fontSize={10} fill="var(--dim)">
+            <text x={L - 6} y={T + 8} textAnchor="end" fontSize={12} fill="var(--dim)">
               {trimNum(maxAbs)}
             </text>
-            <text x={L - 6} y={midY + 3} textAnchor="end" fontSize={10} fill="var(--dim)">
+            <text x={L - 6} y={midY + 3} textAnchor="end" fontSize={12} fill="var(--dim)">
               0
             </text>
-            <text x={L - 6} y={T + plotH} textAnchor="end" fontSize={10} fill="var(--dim)">
+            <text x={L - 6} y={T + plotH} textAnchor="end" fontSize={12} fill="var(--dim)">
               {trimNum(-maxAbs)}
             </text>
             <line x1={L} x2={L + plotW} y1={midY} y2={midY} stroke="var(--border)" strokeWidth={1} />
@@ -1070,16 +1244,16 @@ function NetBars({ data, height = 110 }: { data: { d: string; v: number }[]; hei
                 />
               );
             })}
-            <text x={L} y={height - 3} fontSize={10} fill="var(--dim)">
+            <text x={L} y={height - 3} fontSize={12} fill="var(--dim)">
               {data[0]?.d}
             </text>
-            <text x={L + plotW} y={height - 3} textAnchor="end" fontSize={10} fill="var(--dim)">
+            <text x={L + plotW} y={height - 3} textAnchor="end" fontSize={12} fill="var(--dim)">
               {data[n - 1]?.d}
             </text>
           </svg>
           {hoverPt ? (
             <div
-              className="pointer-events-none absolute top-1 z-10 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs shadow-[var(--shadow-card)]"
+              className="pointer-events-none absolute top-1 z-10 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs shadow-[var(--shadow-card)]"
               style={{ left: Math.max(0, Math.min(w - 170, L + (hover ?? 0) * bw + 10)) }}
             >
               <div className="text-[var(--dim)]">{hoverPt.d}</div>
@@ -1110,26 +1284,26 @@ function MarginCnSection({ block, stages, goMethod }: { block: NonNullable<Dashb
   const full = block.statsFull;
   const cell = (label: string, value: string, sub?: string, cls = "text-[var(--text)]") => (
     <div className="min-w-0">
-      <div className="text-[11px] text-[var(--dim)]">{label}</div>
+      <div className="text-xs text-[var(--dim)]">{label}</div>
       <div className={`truncate text-sm font-medium ${cls}`}>{value}</div>
-      {sub ? <div className="truncate text-[11px] text-[var(--dim)]">{sub}</div> : null}
+      {sub ? <div className="truncate text-xs text-[var(--dim)]">{sub}</div> : null}
     </div>
   );
   return (
-    <div className="mt-6">
+    <div className="mt-4">
       <h3 className="text-base font-bold text-[var(--text)]">融资余额 · 沪深两市的杠杆存量与流向</h3>
-      <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div className="text-sm font-medium text-[var(--text)]">融资余额合计（沪 + 深）</div>
           <div className="text-xs text-[var(--dim)]">{block.date}</div>
         </div>
-        <div className="mt-1 flex flex-wrap items-baseline gap-2">
+        <div className="mt-1 flex h-[30px] items-baseline gap-2 overflow-hidden whitespace-nowrap">
           <span className="font-serif-sc text-2xl font-bold text-[var(--text)]">
             {fmt(block.totalYi, 0)}
             <span className="ml-0.5 text-sm font-normal text-[var(--dim)]">亿元</span>
           </span>
           <span className={`text-xs ${moveColor(block.netYi)}`}>
-            当日融资净买入 {block.netYi >= 0 ? "+" : ""}
+            最新交易日融资净买入 {block.netYi >= 0 ? "+" : ""}
             {fmt(block.netYi, 1)} 亿元
           </span>
           <span className="rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--text)]">
@@ -1139,8 +1313,8 @@ function MarginCnSection({ block, stages, goMethod }: { block: NonNullable<Dashb
         <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
           {cell("沪市融资余额", `${fmt(block.shYi, 0)} 亿元`, "上交所官网")}
           {cell("深市融资余额", `${fmt(block.szYi, 0)} 亿元`, block.szSource === "szse" ? "深交所官网" : "深交所披露 · 东财镜像")}
-          {cell("融资买入额（当日）", `${fmt(block.buyYi, 0)} 亿元`, block.turnoverSharePct != null ? `占两市成交额 ${block.turnoverSharePct.toFixed(1)}%` : undefined)}
-          {cell("融资偿还额（当日）", `${fmt(block.repayYi, 0)} 亿元`)}
+          {cell("融资买入额（最新交易日）", `${fmt(block.buyYi, 0)} 亿元`, block.turnoverSharePct != null ? `占两市成交额 ${block.turnoverSharePct.toFixed(1)}%` : undefined)}
+          {cell("融资偿还额（最新交易日）", `${fmt(block.repayYi, 0)} 亿元`)}
           {cell("融券余额", `${fmt(block.rqyeYi, 1)} 亿元`, "借股做空未还的市值")}
           {cell("融券余量", `${fmt(block.rqylYiGu, 2)} 亿股`)}
           {cell("5 日变化", block.chg5Pct != null ? `${block.chg5Pct >= 0 ? "+" : ""}${block.chg5Pct.toFixed(2)}%` : "—", "融资余额 · 近 5 个交易日", block.chg5Pct != null ? moveColor(block.chg5Pct) : "text-[var(--text)]")}
@@ -1152,21 +1326,21 @@ function MarginCnSection({ block, stages, goMethod }: { block: NonNullable<Dashb
               <SvgLineChart
                 labels={block.chart.map((p) => p.d)}
                 series={[{ name: "融资余额", color: "var(--accent)", values: block.chart.map((p) => p.v) }]}
-                height={170}
+                height={190}
                 yFormat={(v) => trimNum(v)}
                 valueFormat={(v) => `${fmt(v, 0)} 亿元`}
               />
-              <div className="mt-1 text-[11px] text-[var(--dim)]">
+              <div className="chart-caption mt-1 text-xs text-[var(--dim)]" title={`融资余额走势（${winLabel}）· ${block.chart[0]?.d} 至 ${block.chart[block.chart.length - 1]?.d} · ${block.chart.length} 个交易日（与下方窗口百分位同窗口；全样本 ${block.points} 个交易日）`}>
                 融资余额走势（{winLabel}）· {block.chart[0]?.d} 至 {block.chart[block.chart.length - 1]?.d} · {block.chart.length} 个交易日（与下方窗口百分位同窗口；全样本 {block.points} 个交易日）
               </div>
             </div>
           ) : (
-            <div className="mt-3" style={{ height: 170 }} aria-hidden />
+            <div className="mt-3" style={{ height: 190 }} aria-hidden />
           )}
           {near && block.netChart.length >= 2 ? (
             <div className="mt-3">
               <NetBars data={block.netChart} />
-              <div className="mt-1 text-[11px] text-[var(--dim)]">
+              <div className="chart-caption mt-1 text-xs text-[var(--dim)]" title={`融资净买入（买入 − 偿还，${winLabel}）`}>
                 融资净买入（买入 − 偿还，{winLabel}）
               </div>
             </div>
@@ -1174,9 +1348,9 @@ function MarginCnSection({ block, stages, goMethod }: { block: NonNullable<Dashb
         </div>
         {full ? (
           <div className="mt-3 border-t border-[var(--border)] pt-3">
-            <div className="mb-1.5 flex flex-wrap items-center gap-2">
-              <span className="text-xs text-[var(--dim)]">近 5 年百分位（{full.count} 个交易日 · 与决策信号 A1 同口径）</span>
-              <span className="text-sm font-semibold text-[var(--text)]">{full.percentile}</span>
+            <div className="pct-head mb-1.5 flex items-center gap-2">
+              <span className="text-xs text-[var(--dim)]">近 5 年历史百分位（{full.count} 个交易日 · 与决策信号 A1 同口径）</span>
+              <span className="text-sm font-semibold text-[var(--text)]">{pctile(full.percentile)}</span>
               <LabelChip label={full.label} invert={full.invert} />
             </div>
             <PctBar percentile={full.percentile} invert={full.invert} />
@@ -1197,9 +1371,9 @@ function MarginCnSection({ block, stages, goMethod }: { block: NonNullable<Dashb
           {block.szSource === "szse"
             ? "深交所官网披露"
             : "深交所披露，经东方财富数据中心镜像转引（深交所官网接口本机不可达，数值已与深交所披露逐项交叉核对一致）"}
-          。日度 · 已存 {block.points} 个交易日 · 本模块更新于 {stageTimeText(stages, "margin")}，随手动刷新（融资余额与保证金负债分块）更新。
+          。日度 · 已存 {block.points} 个交易日 · 更新于 {stageTimeText(stages, "margin")}。
         </p>
-        <button type="button" onClick={() => goMethod("leverage")} className="mt-1 py-1 text-left text-xs text-[var(--accent)]">
+        <button type="button" onClick={() => goMethod("leverage")} className="mt-1 py-1 text-left text-xs text-[var(--accent-text)]">
           方法讲解：融资余额与保证金负债 →
         </button>
       </div>
@@ -1217,9 +1391,9 @@ function MarginUsSection({ block, stages, goMethod }: { block: NonNullable<Dashb
   const wan = (m: number) => `${fmt(m / 1e6, 3)} 万亿美元`;
   const cell = (label: string, value: string, sub?: string, cls = "text-[var(--text)]") => (
     <div className="min-w-0">
-      <div className="text-[11px] text-[var(--dim)]">{label}</div>
+      <div className="text-xs text-[var(--dim)]">{label}</div>
       <div className={`truncate text-sm font-medium ${cls}`}>{value}</div>
-      {sub ? <div className="truncate text-[11px] text-[var(--dim)]">{sub}</div> : null}
+      {sub ? <div className="truncate text-xs text-[var(--dim)]">{sub}</div> : null}
     </div>
   );
   const norm = (vals: (number | null)[]): (number | null)[] => {
@@ -1230,17 +1404,17 @@ function MarginUsSection({ block, stages, goMethod }: { block: NonNullable<Dashb
   const debtNorm = norm(block.chart.map((p) => p.debt));
   const spxNorm = norm(block.chart.map((p) => p.spx));
   return (
-    <div className="mt-6">
+    <div className="mt-4">
       <h3 className="font-serif-sc text-lg font-bold text-[var(--text)]">保证金负债 · 美股的杠杆存量（FINRA 月度）</h3>
       {!block.fullHistory ? (
         <p className="mt-2 rounded-[var(--radius)] border border-[var(--gold)]/50 bg-[var(--gold)]/10 p-3 text-sm leading-relaxed text-[var(--text)]">全历史待接入：当前仅最近 {block.points} 个月，百分位按此窗口计算（非全历史）。</p>
       ) : null}
-      <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div className="text-sm font-medium text-[var(--text)]">保证金负债（Debit Balances）</div>
           <div className="text-xs text-[var(--dim)]">{block.month} · 月度</div>
         </div>
-        <div className="mt-1 flex flex-wrap items-baseline gap-2">
+        <div className="mt-1 flex h-[30px] items-baseline gap-2 overflow-hidden whitespace-nowrap">
           <span className="font-serif-sc text-2xl font-bold text-[var(--text)]">{wan(block.debtM)}</span>
           <span className="text-xs text-[var(--dim)]">{fmt(block.debtM, 0)} 百万美元（FINRA 原口径）</span>
           {block.yoyPct != null ? (
@@ -1271,7 +1445,7 @@ function MarginUsSection({ block, stages, goMethod }: { block: NonNullable<Dashb
                 yFormat={(v) => trimNum(v)}
                 valueFormat={(v) => `${fmt(v, 1)}（归一化）`}
               />
-              <div className="mt-1 text-[11px] text-[var(--dim)]">
+              <div className="chart-caption mt-1 text-xs text-[var(--dim)]" title={`保证金负债 vs 标普 500（月度，归一化为 100）· ${block.chart[0]?.d.slice(0, 7)} 至 ${block.month} · ${block.chart.length} 个月`}>
                 保证金负债 vs 标普 500（月度，归一化为 100）· {block.chart[0]?.d.slice(0, 7)} 至 {block.month} · {block.chart.length} 个月
               </div>
             </div>
@@ -1281,11 +1455,11 @@ function MarginUsSection({ block, stages, goMethod }: { block: NonNullable<Dashb
         </div>
         {stats ? (
           <div className="mt-3 border-t border-[var(--border)] pt-3">
-            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+            <div className="pct-head mb-1.5 flex items-center gap-2">
               <span className="text-xs text-[var(--dim)]">
                 {block.seedStats ? `百分位（仅最近 ${stats.count} 个月窗口，非全历史）` : `全历史百分位（${stats.count} 个月 · ${block.firstMonth} 至今）`}
               </span>
-              <span className="text-sm font-semibold text-[var(--text)]">{stats.percentile}</span>
+              <span className="text-sm font-semibold text-[var(--text)]">{pctile(stats.percentile)}</span>
               <LabelChip label={stats.label} invert={stats.invert} />
             </div>
             <PctBar percentile={stats.percentile} invert={stats.invert} />
@@ -1297,9 +1471,9 @@ function MarginUsSection({ block, stages, goMethod }: { block: NonNullable<Dashb
           </div>
         ) : null}
         <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
-          数据来源：FINRA Margin Statistics（finra.org 官方月度统计{block.fullHistory ? "，xlsx 全历史" : "，官网页面近月值"})。月度 · 滞后约一个月 · 已存 {block.points} 个月 · 本模块更新于 {stageTimeText(stages, "margin")}，随手动刷新（融资余额与保证金负债分块）更新。
+          数据来源：FINRA Margin Statistics（finra.org 官方月度统计{block.fullHistory ? "，官方全历史文件" : "，官网页面近月值"})。月度 · 滞后约一个月 · 已存 {block.points} 个月 · 更新于 {stageTimeText(stages, "margin")}。
         </p>
-        <button type="button" onClick={() => goMethod("leverage")} className="mt-1 py-1 text-left text-xs text-[var(--accent)]">
+        <button type="button" onClick={() => goMethod("leverage")} className="mt-1 py-1 text-left text-xs text-[var(--accent-text)]">
           方法讲解：融资余额与保证金负债 →
         </button>
       </div>
@@ -1428,6 +1602,61 @@ function FgBandTrack({ score }: { score: number }) {
   );
 }
 
+/** v2.5 overview trio helpers: one card skeleton for 融资余额 / FINRA /
+ *  CNN情绪 so the three cards align row-for-row (title+date, main value
+ *  + enlarged verdict chip, 2x2 sub-metrics, sparkline, percentile foot). */
+function Sparkline({ values, color = "var(--accent)" }: { values: number[]; color?: string }) {
+  const pts = values.filter((v) => Number.isFinite(v));
+  if (pts.length < 2) return <div className="flex h-10 items-center text-xs text-[var(--dim)]">走势样本不足</div>;
+  const min = Math.min(...pts);
+  const max = Math.max(...pts);
+  const span = max - min || 1;
+  const line = pts.map((v, i) => `${((i / (pts.length - 1)) * 100).toFixed(2)},${(30 - ((v - min) / span) * 26).toFixed(2)}`).join(" ");
+  return (
+    <svg viewBox="0 0 100 32" preserveAspectRatio="none" className="block h-10 w-full" aria-hidden>
+      <polyline points={line} fill="none" stroke={color} strokeWidth={1.6} vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+function SubMetric({ label, value, cls = "text-[var(--text)]" }: { label: string; value: string; cls?: string }) {
+  return (
+    <div className="min-w-0">
+      <div className="truncate text-xs text-[var(--dim)]">{label}</div>
+      <div className={`truncate text-sm font-semibold tabular-nums ${cls}`}>{value}</div>
+    </div>
+  );
+}
+/** 0-100 five-band segmented bar with pointer + tick/band labels
+ *  (replaces the semicircle gauge on the overview). */
+function FgSegmentBar({ score }: { score: number }) {
+  const widths = [25, 20, 10, 20, 25];
+  const clamped = Math.max(0, Math.min(100, score));
+  return (
+    <div role="img" aria-label={`恐惧与贪婪指数 ${score.toFixed(1)}，${fgBand(score).label}（0 极度恐惧 — 100 极度贪婪）`}>
+      <div className="relative">
+        <div className="flex h-3 w-full overflow-hidden rounded-full">
+          {FG_BANDS.map((b, i) => (
+            <div key={b.label} style={{ width: `${widths[i]}%`, background: b.color, opacity: 0.75 }} />
+          ))}
+        </div>
+        <div aria-hidden className="absolute top-1/2 h-5 w-[3px] -translate-x-1/2 -translate-y-1/2 rounded bg-[var(--text)] shadow-[0_0_0_1px_var(--bg)]" style={{ left: `${clamped}%` }} />
+      </div>
+      <div aria-hidden className="relative mt-1 h-4 text-xs tabular-nums text-[var(--dim)]">
+        {[0, 25, 45, 55, 75, 100].map((v) => (
+          <span key={v} className={`absolute whitespace-nowrap ${v === 0 ? "" : v === 100 ? "-translate-x-full" : "-translate-x-1/2"} ${v === 45 || v === 55 ? "hidden min-[420px]:inline" : ""}`} style={{ left: `${v}%` }}>{v}</span>
+        ))}
+      </div>
+      <div aria-hidden className="flex h-4 text-xs leading-4 text-[var(--dim)]">
+        {FG_BANDS.map((b, i) => (
+          <span key={b.label} className="relative" style={{ width: `${widths[i]}%` }}>
+            <span className="absolute left-1/2 -translate-x-1/2 whitespace-nowrap">{b.label}</span>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** 美股页「恐惧与贪婪指数」小节 (v109): CNN's composite sentiment
  *  gauge — headline score + five-band gauge, the four comparison
  *  prints, the 7 components with plain-language explainers, the
@@ -1443,21 +1672,21 @@ function FearGreedSection({ block, stages }: { block: NonNullable<Dashboard["fea
   // and was being ellipsis-clipped, hiding the 距低点 figure entirely.
   const cell = (label: string, value: string, sub?: string, wrap = false) => (
     <div className="min-w-0">
-      <div className="text-[11px] text-[var(--dim)]">{label}</div>
+      <div className="text-xs text-[var(--dim)]">{label}</div>
       <div className={`${wrap ? "" : "truncate "}text-sm font-medium text-[var(--text)]`}>{value}</div>
-      {sub ? <div className="truncate text-[11px] text-[var(--dim)]">{sub}</div> : null}
+      {sub ? <div className="truncate text-xs text-[var(--dim)]">{sub}</div> : null}
     </div>
   );
   const cmpRow = (label: string, v: number) => {
     const b = fgBand(v);
     return (
-      <div className="flex items-center justify-between gap-2 border-b border-dashed border-[var(--border)] py-1.5 last:border-b-0">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] py-1.5 last:border-b-0">
         <div className="min-w-0">
           <span className="text-xs text-[var(--dim)]">{label}</span>{" "}
           <span className="text-sm font-medium text-[var(--text)]">{b.label}</span>
         </div>
         <span
-          className="shrink-0 rounded-full px-2 py-0.5 text-sm font-bold"
+          className="shrink-0 rounded-md px-2 py-0.5 text-sm font-bold"
           style={{ background: b.color, color: b.onColor }}
         >
           {v.toFixed(1)}
@@ -1466,17 +1695,17 @@ function FearGreedSection({ block, stages }: { block: NonNullable<Dashboard["fea
     );
   };
   return (
-    <div className="mt-6">
+    <div className="mt-4">
       <h3 className="font-serif-sc text-lg font-bold text-[var(--text)]">恐惧与贪婪指数 · 市场情绪温度计（CNN）</h3>
-      <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+      <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
           <div className="mx-auto w-full max-w-[300px] shrink-0 sm:mx-0">
             <FearGreedGauge score={block.score} />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-baseline gap-2">
               <span className="font-serif-sc text-3xl font-bold text-[var(--text)]">{block.score.toFixed(1)}</span>
-              <span className="rounded-full px-2 py-0.5 text-xs font-bold" style={{ background: band.color, color: band.onColor }}>
+              <span className="rounded-md px-2 py-0.5 text-xs font-bold" style={{ background: band.color, color: band.onColor }}>
                 {band.label}
               </span>
               <span className="text-xs text-[var(--dim)]">更新于 {block.updatedBj}（北京时间，CNN 时间戳）</span>
@@ -1491,8 +1720,19 @@ function FearGreedSection({ block, stages }: { block: NonNullable<Dashboard["fea
         </div>
 
         <div className="mt-4 border-t border-[var(--border)] pt-3">
-          <div className="text-sm font-medium text-[var(--text)]">7 个分项（等权合成总分）</div>
-          <div className="mt-2 grid gap-3 sm:grid-cols-2">
+          <div className="text-sm font-medium text-[var(--text)]">7 个分项 + 综合分（等权合成）</div>
+          <div className="mt-2 card-grid cg2">
+            <div className="min-w-0">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="truncate text-sm font-semibold text-[var(--text)]">综合分（7 分项等权）</span>
+                <span className="shrink-0 text-sm">
+                  <span className="font-bold text-[var(--text)]">{block.score.toFixed(1)}</span>{" "}
+                  <span className="text-xs" style={{ color: band.color }}>{band.label}</span>
+                </span>
+              </div>
+              <FgBandTrack score={block.score} />
+              <div className="mt-1 text-xs text-[var(--dim)]">较前收 {signed(block.score - block.prevClose, 1)} 分 · 较 1 周前 {signed(block.score - block.prevWeek, 1)} 分</div>
+            </div>
             {block.components.map((c) => {
               const meta = FG_COMPONENT_META[c.key];
               const b = fgBand(c.score);
@@ -1529,7 +1769,7 @@ function FearGreedSection({ block, stages }: { block: NonNullable<Dashboard["fea
                 yFormat={(v) => trimNum(v)}
                 valueFormat={(v) => fmt(v, 1)}
               />
-              <div className="mt-1 text-[11px] text-[var(--dim)]">
+              <div className="chart-caption mt-1 text-xs text-[var(--dim)]" title={`历史走势（日度）· ${block.chart[0]?.d} 至 ${block.chart[block.chart.length - 1]?.d} · 共 ${block.points} 个交易日`}>
                 历史走势（日度）· {block.chart[0]?.d} 至 {block.chart[block.chart.length - 1]?.d} · 共 {block.points} 个交易日
               </div>
             </div>
@@ -1540,11 +1780,11 @@ function FearGreedSection({ block, stages }: { block: NonNullable<Dashboard["fea
 
         {stats ? (
           <div className="mt-3 border-t border-[var(--border)] pt-3">
-            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+            <div className="pct-head mb-1.5 flex items-center gap-2">
               <span className="text-xs text-[var(--dim)]">
-                近 1 年百分位（{stats.count} 个交易日 · {block.statsFrom} 至今）
+                近 1 年历史百分位（{stats.count} 个交易日 · {block.statsFrom} 至今）
               </span>
-              <span className="text-sm font-semibold text-[var(--text)]">{stats.percentile}</span>
+              <span className="text-sm font-semibold text-[var(--text)]">{pctile(stats.percentile)}</span>
               <LabelChip label={stats.label} invert={stats.invert} />
             </div>
             <PctBar percentile={stats.percentile} invert={stats.invert} />
@@ -1558,7 +1798,7 @@ function FearGreedSection({ block, stages }: { block: NonNullable<Dashboard["fea
         ) : null}
 
         <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
-          数据来源：CNN Business Fear &amp; Greed Index（production.dataviz.cnn.io 官方数据端点）。指数盘中更新，本卡为 CNN 时间戳 {block.updatedBj}（北京时间）的读数 · 已存 {block.points} 个交易日 · 本模块更新于 {stageTimeText(stages, "feargreed")}，随手动刷新（恐惧与贪婪指数分块）更新。
+          数据来源：CNN Business Fear &amp; Greed Index（production.dataviz.cnn.io 官方数据端点）。指数盘中更新，本卡为 CNN 时间戳 {block.updatedBj}（北京时间）的读数 · 已存 {block.points} 个交易日 · 更新于 {stageTimeText(stages, "feargreed")}。
         </p>
       </div>
     </div>
@@ -1600,22 +1840,22 @@ function WatchPeBlock({ pe, peStatus }: { pe: WatchPe | null; peStatus: WatchPeS
     <div className="mt-3 border-t border-[var(--border)] pt-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div className="text-xs font-medium text-[var(--text)]">估值 · 历史 PE 百分位（主看）</div>
-        <div className="text-[11px] text-[var(--dim)]">近 5 年 · 季度末 PE</div>
+        <div className="text-xs text-[var(--dim)]">近 5 年 · 季度末 PE</div>
       </div>
       {peStatus === "loading" ? <p className="mt-2 text-sm text-[var(--dim)]">估值数据拉取中…</p> : null}
       {peStatus === "error" ? (
-        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">估值数据本次拉取失败，PE 百分位暂不显示、不估算；重新打开美股页会重试。</p>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">估值数据暂缺</p>
       ) : null}
       {peStatus === "ready" && hist ? (
         <>
           <div className="mb-1.5 mt-2 flex flex-wrap items-center gap-2">
-            <span className="text-xs text-[var(--dim)]">PE 历史百分位（近 5 年 · {hist.n} 个季末点）</span>
-            <span className="text-sm font-semibold text-[var(--text)]">{hist.percentile}</span>
+            <span className="text-xs text-[var(--dim)]">历史 PE 百分位（近 5 年 · {hist.n} 个季末点）</span>
+            <span className="text-sm font-semibold text-[var(--text)]">{pctile(hist.percentile)}</span>
             <LabelChip label={pePositionLabel(hist.percentile)} />
           </div>
           <PctBar percentile={hist.percentile} />
           <p className="mt-2 text-sm leading-relaxed text-[var(--text)]">
-            当前 TTM 市盈率 {fmt(hist.current, 1)} 倍，高于近 5 年 {hist.percentile}% 的季末 PE（季末 PE 中位数 {fmt(hist.median, 1)} 倍）
+            当前 TTM 市盈率 {fmt(hist.current, 1)} 倍，高于近 5 年 {pctile(hist.percentile)}% 的季末 PE（季末 PE 中位数 {fmt(hist.median, 1)} 倍）
           </p>
           <p className="mt-1 text-sm text-[var(--dim)]">
             双口径现值：TTM 市盈率 {pe?.peTtm != null ? `${fmt(pe.peTtm, 1)} 倍` : "本次未取到"} · 前瞻市盈率（NTM）{" "}
@@ -1668,17 +1908,18 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
   const isWatch = inst.asset === "uswatch";
   const maCell = (label: string, v: number | null) => (
     <div>
-      <div className="text-[11px] text-[var(--dim)]">{label}</div>
-      <div className={`text-sm font-medium ${v == null ? "text-[var(--dim)]" : inst.price >= v ? "text-[var(--up)]" : "text-[var(--down)]"}`}>
+      <div className="text-xs text-[var(--dim)]">{label}</div>
+      <div className="text-sm font-medium text-[var(--text)]">
         {v == null ? "—" : fmt(v, inst.decimals)}
+        {v != null ? <span className={`ml-1 text-xs ${inst.price >= v ? "text-[var(--accent-text)]" : "text-[var(--gold)]"}`}>{inst.price >= v ? "现价在上方" : "现价在下方"}</span> : null}
       </div>
     </div>
   );
   return (
-    <article ref={cardRef} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+    <article ref={cardRef} className="hover-lift h-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 sm:p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h3 className="font-serif-sc text-lg font-bold text-[var(--text)]">{inst.name}</h3>
+          <h3 className="text-[13px] font-semibold text-[var(--text)]">{inst.name}</h3>
           <div className="text-xs text-[var(--dim)]">{inst.sub}</div>
         </div>
         <div className="text-right">
@@ -1687,54 +1928,81 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
             <span className="ml-1 text-xs font-normal text-[var(--dim)]">{inst.unit}</span>
           </div>
           {CN_ETF_PROXY_KEYS.has(inst.key) ? (
-            <div className="mt-1 text-[11px] leading-snug text-[var(--dim)]">ETF 代理 · 非指数点位</div>
+            <div className="mt-1 h-4 text-xs leading-4 text-[var(--dim)]">ETF 代理 · 非指数点位</div>
           ) : null}
           <div className={`mt-1 text-sm font-medium ${inst.changePct != null ? moveColor(inst.changePct) : "text-[var(--dim)]"}`}>
             {inst.changePct != null ? (
               <>
-                {signed(inst.changePct, 2)}% <span className="font-normal text-[var(--dim)]">· {inst.date}</span>
+                {arrow(inst.changePct)}{signed(inst.changePct, 2)}% <span className="font-normal text-[var(--dim)]">· 最新交易日 {inst.date}</span>
               </>
             ) : (
               <>
-                — <span className="font-normal text-[var(--dim)]">· {inst.date}</span>
+                — <span className="font-normal text-[var(--dim)]">· 最新交易日 {inst.date}</span>
               </>
-            )}
+            )}{" "}
+            <StaleBadge date={inst.date} />
           </div>
-          {inst.changeNote ? <div className="mt-0.5 text-[11px] leading-snug text-[var(--gold)]">{inst.changeNote}</div> : null}
-          {inst.partial ? (
-            <div className="mt-1">
-              <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-[11px] font-medium leading-tight text-[var(--gold)]">
-                盘中快照，未收盘
-              </span>
-            </div>
-          ) : null}
         </div>
+      </div>
+      {/* v2.6: anomaly notes live in ONE fixed-height truncated row
+          (full text on hover); every card reserves it, so a warning
+          (e.g. macro VIX) no longer pushes its chart down vs peers. */}
+      <div
+        className="mt-1 h-5 truncate text-xs leading-5"
+        title={[dataNoteOf(inst) ? `数据标注：${dataNoteOf(inst)}` : null, inst.changeNote, inst.partial ? "盘中快照，未收盘" : null].filter(Boolean).join(" · ") || undefined}
+      >
+        {dataNoteOf(inst) ? <span className="text-[var(--warn)]">数据标注：{dataNoteOf(inst)}</span> : null}
+        {inst.changeNote ? <span className="text-[var(--gold)]">{dataNoteOf(inst) ? " · " : ""}{inst.changeNote}</span> : null}
+        {inst.partial ? <span className="font-medium text-[var(--gold)]">{dataNoteOf(inst) || inst.changeNote ? " · " : ""}盘中快照，未收盘</span> : null}
       </div>
 
       <div className="mt-3">
         {chart.length >= 2 ? (
           <MiniChart data={chart} color="var(--accent)" />
         ) : (
-          <div className="flex h-[120px] w-full items-center justify-center text-[11px] text-[var(--dim)]" aria-hidden>
+          <div className="chart-frame flex w-full items-center justify-center text-xs text-[var(--dim)]" aria-hidden>
             {chartQ.isError ? "走势图读取失败" : "走势图加载中…"}
           </div>
         )}
-        <div className="mt-1 flex justify-between text-[11px] text-[var(--dim)]">
-          <span>
-            {winLabel}走势 · {inst.chartMeta.from} 至 {inst.chartMeta.to} · {inst.chartMeta.count} 个交易日（与下方百分位同窗口）
-          </span>
-          <span>
-            52 周位置 {Math.round(inst.pos52)}%（0 = 年内最低，100 = 年内最高）
-          </span>
+        <div className="chart-caption mt-1 text-xs text-[var(--dim)]" title={`${winLabel}走势 · ${inst.chartMeta.from} 至 ${inst.chartMeta.to} · ${inst.chartMeta.count} 个交易日（与下方百分位同窗口）`}>
+          {winLabel}走势 · {inst.chartMeta.from} 至 {inst.chartMeta.to} · {inst.chartMeta.count} 个交易日（与下方百分位同窗口）
+        </div>
+        <div className="flex h-4 items-baseline justify-between text-xs leading-4 text-[var(--dim)]">
+          <span>52 周位置 <span className="font-medium text-[var(--text)]">{Math.round(inst.pos52)}%</span></span>
+          <span>0 = 年内最低 · 100 = 年内最高</span>
         </div>
         <div className="mt-1">
           <PctBar percentile={inst.pos52} height="h-1.5" ariaRound1 />
         </div>
       </div>
 
+      {inst.sectorExcess ? (
+        <div className="mt-2 flex h-5 items-baseline justify-between text-xs leading-5 text-[var(--dim)]" title={`统一窗口 ${inst.sectorExcess.fromDate} 至 ${inst.sectorExcess.toDate}（${inst.sectorExcess.tradingDays} 个交易日）`}>
+          <span>近 3 月超额（对{inst.sectorExcess.benchmarkName}）</span>
+          <span className={`font-medium ${moveColor(inst.sectorExcess.excessPct)}`}>{signed(inst.sectorExcess.excessPct, 1)} 个百分点</span>
+        </div>
+      ) : null}
+      {inst.dividend ? (
+        <div className="mt-2 border-t border-[var(--border)] pt-2 text-xs leading-relaxed text-[var(--dim)]">
+          <div className="flex items-baseline justify-between gap-2">
+            <span>股息率（近 12 月）</span>
+            <span className="font-medium text-[var(--text)]">{inst.dividend.divYieldPct != null ? `${fmt(inst.dividend.divYieldPct, 2)}%` : "暂未取得"}</span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span>近 12 月每份分红</span>
+            <span className="font-medium text-[var(--text)]">{inst.dividend.ttmDividendPerShare != null ? `${fmt(inst.dividend.ttmDividendPerShare, 3)} ${inst.dividend.currency}` : "暂未取得"}</span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span>派息月份</span>
+            <span className="font-medium text-[var(--text)]">{inst.dividend.payoutMonths.length ? inst.dividend.payoutMonths.map((m) => `${m}月`).join("、") : "暂无日历"}</span>
+          </div>
+          {inst.dividend.statusNote ? <p className="mt-1">{inst.dividend.statusNote}</p> : null}
+          {inst.dividend.payoutNote ? <p className="mt-0.5">{inst.dividend.payoutNote}</p> : null}
+        </div>
+      ) : null}
       {isWatch && inst.key !== "uso" && peStatus ? <WatchPeBlock pe={pe ?? null} peStatus={peStatus} /> : null}
       {isWatch && inst.key === "uso" ? (
-        <div className="mt-3 border-t border-[var(--border)] pt-3">
+        <div className="mt-3 min-h-[9.5rem] border-t border-[var(--border)] pt-3">
           <div className="text-xs font-medium text-[var(--text)]">估值 · 不适用市盈率</div>
         </div>
       ) : null}
@@ -1745,16 +2013,17 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
           <p className="mt-1 text-sm leading-relaxed text-[var(--text)]">
             当前 TTM PE {fmt(inst.peCurrent.value, 2)} 倍（{inst.key === "ndx" || inst.key === "qqq" ? "纳斯达克100指数" : "恒生指数"}，数据日期 {inst.peCurrent.date}）。
           </p>
-          <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
             来源：{inst.peCurrent.source}
           </p>
         </div>
       ) : null}
       {inst.peAccumulating && !inst.peHist ? (
-        <div className="mt-3 border-t border-[var(--border)] pt-3">
-          <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-[11px] text-[var(--dim)]">
-            {inst.peAccumulatingCount != null ? `积累中 ${inst.peAccumulatingCount}/8` : "积累中"}
+        <div className="mt-3 min-h-[9.5rem] border-t border-[var(--border)] pt-3">
+          <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">
+            {inst.peAccumulatingCount != null ? `样本积累中 ${inst.peAccumulatingCount}/8` : "样本积累中"}
           </span>
+          <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">历史 PE 百分位需至少 8 个样本点才有统计意义；样本攒够后自动显示，攒够前不估算、不拿价格百分位冒充估值。</p>
         </div>
       ) : null}
       {inst.fwdPe ? (
@@ -1765,8 +2034,8 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
             {inst.fwdPe.avg5 != null ? `，${inst.fwdPe.value < inst.fwdPe.avg5 ? "低于" : inst.fwdPe.value > inst.fwdPe.avg5 ? "高于" : "等于"} 5 年均值 ${fmt(inst.fwdPe.avg5, 2)} 倍` : ""}
             {inst.fwdPe.avg10 != null ? `、10 年均值 ${fmt(inst.fwdPe.avg10, 2)} 倍` : ""}。
             {inst.fwdPe.percentile != null
-              ? `处在近 5 年前瞻 PE 的百分位 ${inst.fwdPe.percentile}（样本 ${inst.fwdPe.n} 笔）。`
-              : `近 5 年百分位积累中（已存 ${inst.fwdPe.n} 笔，满 8 笔后显示）。`}
+              ? `处在近 5 年前瞻 PE 的百分位 ${pctile(inst.fwdPe.percentile)}（样本 ${inst.fwdPe.n} 笔）。`
+              : `近 5 年历史百分位样本积累中（已存 ${inst.fwdPe.n} 笔，满 8 笔后显示）。`}
           </p>
           {inst.fwdPe.points.length >= 3 ? (
             <>
@@ -1779,7 +2048,7 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
                   valueFormat={(v) => `${fmt(v, 2)} 倍`}
                 />
               </div>
-              <div className="mt-1 text-[11px] text-[var(--dim)]">
+              <div className="chart-caption mt-1 text-xs text-[var(--dim)]" title={`前瞻 PE 走势 · ${inst.fwdPe.points[0]?.d} 至 ${inst.fwdPe.points[inst.fwdPe.points.length - 1]?.d} · ${inst.fwdPe.points.length} 笔`}>
                 前瞻 PE 走势 · {inst.fwdPe.points[0]?.d} 至 {inst.fwdPe.points[inst.fwdPe.points.length - 1]?.d} · {inst.fwdPe.points.length} 笔
                 {inst.fwdPe.avg5 != null || inst.fwdPe.avg10 != null
                   ? ` · 参考刻度：${inst.fwdPe.avg5 != null ? `5 年均值 ${fmt(inst.fwdPe.avg5, 2)} 倍` : ""}${inst.fwdPe.avg5 != null && inst.fwdPe.avg10 != null ? " / " : ""}${inst.fwdPe.avg10 != null ? `10 年均值 ${fmt(inst.fwdPe.avg10, 2)} 倍` : ""}`
@@ -1787,7 +2056,7 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
               </div>
             </>
           ) : null}
-          <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
             来源：{inst.fwdPe.source}
             {inst.key === "ndx" || inst.key === "qqq" ? "纳指前瞻值另有 dollarliquidity 日度重建值 18.25×（2026-11-18）作交叉核对，未入库。" : ""}
             {inst.key.startsWith("sec_") ? "；S&P 500 板块指数口径（SPDR 板块 ETF 跟踪同一指数）；前瞻 PE 用分析师预期盈利、与 TTM 口径不同，不直接对比。" : ""}
@@ -1799,23 +2068,23 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
         <div className="mt-3 border-t border-[var(--border)] pt-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <div className="text-xs font-medium text-[var(--text)]">估值 · 历史 PE 百分位（主看）</div>
-            <div className="text-[11px] text-[var(--dim)]">TTM · 近 5 年 · {inst.peHist.cadence} PE</div>
+            <div className="text-xs text-[var(--dim)]">TTM · 近 5 年 · {inst.peHist.cadence} PE</div>
           </div>
           <div className="mb-1.5 mt-2 flex flex-wrap items-center gap-2">
             <span className="text-xs text-[var(--dim)]">历史 PE 百分位（TTM，近 5 年，样本 {inst.peHist.n}）</span>
-            <span className="text-sm font-semibold text-[var(--text)]">{inst.peHist.percentile}</span>
+            <span className="text-sm font-semibold text-[var(--text)]">{pctile(inst.peHist.percentile)}</span>
             <LabelChip label={pePositionLabel(inst.peHist.percentile)} />
           </div>
           <PctBar percentile={inst.peHist.percentile} />
           <p className="mt-2 text-sm leading-relaxed text-[var(--text)]">
-            当前 PE {fmt(inst.peHist.current, 2)} 倍（{inst.peHist.indexName}，数据日期 {inst.peHist.lastDate}），高于近 5 年 {inst.peHist.percentile}% 的{inst.peHist.cadence} PE（{inst.peHist.cadence} PE 中位数 {fmt(inst.peHist.median, 2)} 倍）
+            当前 PE {fmt(inst.peHist.current, 2)} 倍（{inst.peHist.indexName}，数据日期 {inst.peHist.lastDate}），高于近 5 年 {pctile(inst.peHist.percentile)}% 的{inst.peHist.cadence} PE（{inst.peHist.cadence} PE 中位数 {fmt(inst.peHist.median, 2)} 倍）
           </p>
-          <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
             来源：{inst.peHist.source}；窗口 {inst.peHist.firstDate} 至 {inst.peHist.lastDate}，共 {inst.peHist.n} 个{inst.peHist.cadence}点。
           </p>
         </div>
       ) : inst.peNoData ? (
-        <div className="mt-3 border-t border-[var(--border)] pt-3">
+        <div className="mt-3 min-h-[9.5rem] border-t border-[var(--border)] pt-3">
           <div className="text-xs font-medium text-[var(--text)]">估值 · 历史 PE 百分位</div>
           <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
             暂无历史 PE 数据
@@ -1826,7 +2095,7 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
       {inst.yieldStats ? (
         <div className="mt-3 border-t border-[var(--border)] pt-3">
           <div className="mb-1 text-xs font-medium text-[var(--text)]">估值尺度 · 对应收益率 / 利差的历史百分位（主看）</div>
-          <p className="mb-2 text-[11px] leading-relaxed text-[var(--dim)]">
+          <p className="mb-2 text-xs leading-relaxed text-[var(--dim)]">
             {inst.yieldLabel}。
           </p>
           <StatsGrid stats={inst.yieldStats} unit={inst.yieldUnit} decimals={2} charted />
@@ -1834,12 +2103,19 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
       ) : null}
 
       {inst.priceStats ? (
+        inst.yieldStats ? (
+          <details className="mt-3 border-t border-[var(--border)] pt-2">
+            <summary className="cursor-pointer py-1 text-xs font-medium text-[var(--dim)]">价格的历史位置（次要，展开）▸</summary>
+            <StatsGrid stats={inst.priceStats} unit="" decimals={inst.decimals} charted positionOnly />
+          </details>
+        ) : (
         <div className="mt-3 border-t border-[var(--border)] pt-3">
           <div className="mb-1 text-xs font-medium text-[var(--text)]">
             价格的历史位置
           </div>
           <StatsGrid stats={inst.priceStats} unit="" decimals={inst.decimals} charted positionOnly />
         </div>
+        )
       ) : null}
 
       <div className="mt-3 grid grid-cols-4 gap-2 border-t border-[var(--border)] pt-3">
@@ -1848,24 +2124,40 @@ function InstrumentCard({ inst, goMethod, pe, peStatus }: { inst: Instrument; go
         {maCell("MA120", inst.ma120)}
         {maCell("MA250", inst.ma250)}
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-xs">
+      <div className="mt-1 h-4 truncate text-xs leading-4 text-[var(--warn)]" title={inst.ma20 != null && inst.ma60 != null && inst.ma20 === inst.ma60 ? "MA20 与 MA60 同值，均线存疑（疑似数据异常，勿据此判断趋势）" : undefined}>
+        {inst.ma20 != null && inst.ma60 != null && inst.ma20 === inst.ma60 ? "⚠ MA20 与 MA60 同值，均线存疑（疑似数据异常，勿据此判断趋势）" : ""}
+      </div>
+      <div className="mt-2 flex h-6 flex-wrap items-center gap-1.5 overflow-hidden text-xs">
         <span className="rounded-full bg-[var(--border)]/60 px-2 py-1 text-[var(--text)]">{inst.trendState}</span>
         <span className="rounded-full bg-[var(--border)]/60 px-2 py-1 text-[var(--text)]">{inst.crossState}</span>
       </div>
 
+      <div aria-hidden className="mt-auto min-h-3" />
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className="mt-3 w-full rounded-lg border border-[var(--border)] py-2 text-sm font-medium text-[var(--text)]"
+        className="w-full rounded-md border border-[var(--border)] py-2 text-sm font-medium text-[var(--text)]"
       >
         {open ? "收起全部指标" : `展开全部指标（${inst.indicators.length} 个）`}
       </button>
       {open ? (
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        <div className="mt-3 card-grid cg2">
           {inst.indicators.map((ind) => (
             <IndicatorCard key={ind.key} ind={ind} goMethod={goMethod} />
           ))}
+          {inst.indicators.length % 2 === 1 && inst.ma250 != null && inst.ma250 > 0 ? (
+            <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+              <div className="text-sm font-medium text-[var(--text)]">年线偏离（现价 ÷ MA250 − 1）</div>
+              <div className={`mt-1 font-serif-sc text-2xl font-bold ${moveColor(inst.price / inst.ma250 - 1)}`}>
+                {signed((inst.price / inst.ma250 - 1) * 100, 1)}%
+              </div>
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                现价 {fmt(inst.price, inst.decimals)}{inst.unit}，年线（MA250）{fmt(inst.ma250, inst.decimals)}{inst.unit}（{inst.date}）。
+                偏离为正 = 在年线之上运行，负 = 在年线之下；偏离过大说明这段趋势已经走得很远，回调时年线是第一道参照。
+              </p>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </article>
@@ -1882,15 +2174,21 @@ function InstrumentList({
   goMethod,
   peByKey,
   peStatus,
+  ranks,
+  gridCls = "cg-xl2",
 }: {
   instruments: Instrument[];
   goMethod: (id: string) => void;
   peByKey?: Map<string, WatchPe>;
   peStatus?: WatchPeStatus;
+  ranks?: Map<string, number>;
+  gridCls?: string;
 }) {
   return (
-    <div className="mt-3 grid gap-3">
+    <div className={`mt-3 card-grid ${gridCls} cg-gap3`}>
       {instruments.map((inst) => (
+        <div key={inst.key} className="relative">
+          {ranks?.has(inst.key) ? <span className="absolute -left-1 -top-1 z-10 rounded-full bg-[var(--accent)] px-2 py-0.5 text-xs font-bold text-white shadow">#{ranks.get(inst.key)}</span> : null}
         <InstrumentCard
           key={inst.key}
           inst={inst}
@@ -1898,6 +2196,7 @@ function InstrumentList({
           pe={peByKey && inst.asset === "uswatch" ? (peByKey.get(inst.key) ?? null) : undefined}
           peStatus={peByKey && inst.asset === "uswatch" ? peStatus : undefined}
         />
+        </div>
       ))}
     </div>
   );
@@ -1911,7 +2210,7 @@ function FibCard({ fib, goMethod }: { fib: Fib; goMethod: (id: string) => void }
   const money = (v: number) => `${fib.unit === "美元" ? "$" : ""}${fmt(v, fib.decimals)}`;
   const ladder = [...fib.levels].sort((a, b) => b.price - a.price);
   return (
-    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h3 className="font-serif-sc text-lg font-bold text-[var(--text)]">{fib.name} · 斐波那契回撤</h3>
@@ -1931,11 +2230,11 @@ function FibCard({ fib, goMethod }: { fib: Fib; goMethod: (id: string) => void }
           </div>
           <div className="mt-1">
             {fib.verified ? (
-              <span className="inline-block rounded-full bg-[var(--down)]/15 px-2 py-0.5 text-[11px] font-medium leading-tight text-[var(--down)]">
+              <span className="inline-block rounded-full bg-[var(--down)]/15 px-2 py-0.5 text-xs font-medium leading-tight text-[var(--down)]">
                 锚点已由第二数据源验证（见下方注记）
               </span>
             ) : (
-              <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-[11px] font-medium leading-tight text-[var(--gold)]">
+              <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-xs font-medium leading-tight text-[var(--gold)]">
                 锚点第二源未确认，下单前请再核对
               </span>
             )}
@@ -1945,7 +2244,7 @@ function FibCard({ fib, goMethod }: { fib: Fib; goMethod: (id: string) => void }
 
       <p className="mt-3 text-sm leading-relaxed text-[var(--text)]">{fib.positionText}</p>
 
-      <div className="mt-3 overflow-hidden rounded-lg border border-[var(--border)]">
+      <div className="mt-3 overflow-hidden rounded-md border border-[var(--border)]">
         <table className="w-full text-sm">
           <thead>
             <tr className="bg-[var(--surface-2)] text-left text-xs text-[var(--dim)]">
@@ -1963,11 +2262,11 @@ function FibCard({ fib, goMethod }: { fib: Fib; goMethod: (id: string) => void }
                 <tr key={`${lv.kind}-${lv.ratio}`} className={`border-t border-[var(--border)] ${isNearest ? "bg-[var(--accent)]/10 font-medium" : ""}`}>
                   <td className="px-3 py-1.5 text-[var(--text)]">
                     {lv.label}
-                    {isNearest ? <span className="ml-2 text-[11px] text-[var(--accent)]">← 最近一档</span> : null}
+                    {isNearest ? <span className="ml-2 text-xs text-[var(--accent-text)]">← 最近一档</span> : null}
                   </td>
                   <td className="px-3 py-1.5 text-right text-[var(--text)]">{money(lv.price)}</td>
-                  <td className="px-3 py-1.5 text-right text-[var(--dim)]">{signed(lv.distPct, 2)}%</td>
-                  <td className={`px-3 py-1.5 text-right ${lv.side === "below" ? "text-[var(--down)]" : lv.side === "above" ? "text-[var(--up)]" : "text-[var(--accent)]"}`}>{role}</td>
+                  <td className="data-bar px-3 py-1.5 text-right tabular-nums text-[var(--dim)]" style={{ "--bar-pct": Math.min(100, Math.abs(lv.distPct) * 3), "--bar-color": lv.distPct >= 0 ? "rgba(246,70,93,.16)" : "rgba(8,153,129,.16)" } as CSSProperties}>{signed(lv.distPct, 2)}%</td>
+                  <td className={`px-3 py-1.5 text-right ${lv.side === "below" ? "text-[var(--down)]" : lv.side === "above" ? "text-[var(--up)]" : "text-[var(--accent-text)]"}`}>{role}</td>
                 </tr>
               );
             })}
@@ -1976,8 +2275,8 @@ function FibCard({ fib, goMethod }: { fib: Fib; goMethod: (id: string) => void }
       </div>
 
       <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">{fib.verifyNote}</p>
-      <button type="button" onClick={() => goMethod("fibonacci")} className="mt-1 py-1 text-left text-xs text-[var(--accent)]">
-        斐波那契回撤的方法说明 →
+      <button type="button" onClick={() => goMethod("fibonacci")} className="mt-1 py-1 text-left text-xs text-[var(--accent-text)]">
+        方法说明 →
       </button>
     </article>
   );
@@ -1994,11 +2293,15 @@ function SectorView({
   instruments,
   benchmarkName,
   goMethod,
+  desc,
+  benchmarkInst,
 }: {
   title: string;
   instruments: Instrument[];
   benchmarkName: string;
   goMethod: (id: string) => void;
+  desc?: string;
+  benchmarkInst?: Instrument;
 }) {
   const ranked = [...instruments].sort((a, b) => {
     const ra = indVal(a, "relstrength") ?? -Infinity;
@@ -2007,16 +2310,16 @@ function SectorView({
   });
   return (
     <section>
-      <SectionHead title={title} />
-      <ScrollHint className="mt-3 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <SectionHead title={title} desc={desc} />
+      <ScrollHint className="mt-3 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
         <div className="mb-2 flex items-baseline justify-between gap-2">
           <span className="text-sm font-medium text-[var(--text)]">板块轮动榜 · 近 3 月跑赢{benchmarkName}幅度排名</span>
-          <button type="button" onClick={() => goMethod("sectorrotation")} className="shrink-0 py-1 text-xs text-[var(--accent)]">
+          <button type="button" onClick={() => goMethod("sectorrotation")} className="shrink-0 py-1 text-xs text-[var(--accent-text)]">
             什么是板块轮动 →
           </button>
         </div>
         {/* M-P1-5c: no min-width below sm — the old min-w-[520px] pushed
-            the last header （价格历史位置） past the phone's edge, half-cutting
+            the last header （价格历史百分位） past the phone's edge, half-cutting
             its final character. Tighter type/padding fits all six columns
             at ~375px; headers wrap whole rather than clip, and the last
             cell may break before its label but never inside it.
@@ -2026,10 +2329,10 @@ function SectorView({
             <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
               <th className="py-1 pr-1 font-normal sm:pr-2">板块</th>
               <th className="py-1 pr-1 text-right font-normal sm:pr-2">最新价</th>
-              <th className="py-1 pr-1 text-right font-normal sm:pr-2">今日</th>
+              <th className="py-1 pr-1 text-right font-normal sm:pr-2">最新交易日涨跌</th>
               <th className="py-1 pr-1 text-right font-normal sm:pr-2">近3月涨跌</th>
               <th className="py-1 pr-1 text-right font-normal sm:pr-2">跑赢基准</th>
-              <th className="py-1 text-right font-normal">价格历史位置</th>
+              <th className="py-1 text-right font-normal">价格历史百分位</th>
             </tr>
           </thead>
           <tbody>
@@ -2043,15 +2346,15 @@ function SectorView({
                     {inst.name}
                   </td>
                   <td className="py-2 pr-1 text-right text-[var(--text)] sm:pr-2">{fmt(inst.price, inst.decimals)}</td>
-                  <td className={`py-2 pr-1 text-right sm:pr-2 ${inst.changePct != null ? moveColor(inst.changePct) : "text-[var(--dim)]"}`}>
-                    {inst.changePct != null ? `${signed(inst.changePct, 2)}%` : "—"}
+                  <td className={`data-bar py-2 pr-1 text-right tabular-nums sm:pr-2 ${inst.changePct != null ? moveColor(inst.changePct) : "missing"}`} style={{ "--bar-pct": Math.min(100, Math.abs(inst.changePct ?? 0) * 12), "--bar-color": (inst.changePct ?? 0) >= 0 ? "rgba(246,70,93,.16)" : "rgba(8,153,129,.16)" } as CSSProperties}>
+                    {inst.changePct != null ? `${arrow(inst.changePct)}${signed(inst.changePct, 2)}%` : "—"}
                   </td>
-                  <td className={`py-2 pr-1 text-right sm:pr-2 ${mom != null ? moveColor(mom) : ""}`}>{mom != null ? `${signed(mom, 1)}%` : "—"}</td>
-                  <td className={`py-2 pr-1 text-right font-medium sm:pr-2 ${rs != null ? moveColor(rs) : ""}`}>{rs != null ? `${signed(rs, 1)}%` : "—"}</td>
+                  <td className={`data-bar py-2 pr-1 text-right tabular-nums sm:pr-2 ${mom != null ? moveColor(mom) : "missing"}`} style={{ "--bar-pct": Math.min(100, Math.abs(mom ?? 0)), "--bar-color": (mom ?? 0) >= 0 ? "rgba(246,70,93,.16)" : "rgba(8,153,129,.16)" } as CSSProperties}>{mom != null ? `${arrow(mom)}${signed(mom, 1)}%` : "—"}</td>
+                  <td className={`data-bar py-2 pr-1 text-right font-medium tabular-nums sm:pr-2 ${rs != null ? moveColor(rs) : "missing"}`} style={{ "--bar-pct": Math.min(100, Math.abs(rs ?? 0) * 2), "--bar-color": (rs ?? 0) >= 0 ? "rgba(246,70,93,.16)" : "rgba(8,153,129,.16)" } as CSSProperties}>{rs != null ? `${arrow(rs)}${signed(rs, 1)}%` : "—"}</td>
                   <td className="py-2 text-right text-[var(--dim)]">
                     {inst.priceStats ? (
                       <>
-                        {inst.priceStats.percentile} · <span className="whitespace-nowrap">{inst.priceStats.label}</span>
+                        {pctile(inst.priceStats.percentile)} · <span className="whitespace-nowrap">{inst.priceStats.label}</span>
                       </>
                     ) : (
                       "—"
@@ -2063,7 +2366,14 @@ function SectorView({
           </tbody>
         </table>
       </ScrollHint>
-      <InstrumentList instruments={instruments} goMethod={goMethod} />
+      <InstrumentList
+        instruments={benchmarkInst ? [...ranked, benchmarkInst] : ranked}
+        goMethod={goMethod}
+        ranks={new Map(ranked.map((r, i) => [r.key, i + 1]))}
+      />
+      {benchmarkInst ? (
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">最后一张是基准{benchmarkName}本身（不参与轮动排名），板块卡的相对强弱都是和它比出来的。</p>
+      ) : null}
     </section>
   );
 }
@@ -2075,57 +2385,47 @@ function SectorView({
 function RateBondsView({ data, goMethod }: { data: Dashboard; goMethod: (id: string) => void }) {
   const winLabel = useWindowLabel();
   const y = data.yields;
-  if (!y) return <p className="py-10 text-center text-sm text-[var(--dim)]">收益率数据尚未拉取到，请点右上角刷新。</p>;
+  if (!y) return <div className="mt-3"><EmptyState reason="该模块暂无数据" eta="下次定时刷新后" /></div>;
   const mainSpreads = data.derived.filter((d) => ["cnTermSpread1y", "cnTermSpread", "usTermSpread", "cnUsSpread"].includes(d.key));
-  const segSpreads = data.derived.filter((d) => ["cnSeg5y2y", "cnSeg10y5y", "cnSeg30y10y", "usSeg30y10y"].includes(d.key));
+  const segSpreads = data.derived.filter((d) => ["cnSeg5y2y", "cnSeg10y5y", "cnSeg30y10y", "cnSeg30y5y", "usSeg30y10y"].includes(d.key));
   const bondEtfs = data.instruments.filter((i) => i.asset === "bondetf");
   const usByKey = new Map(y.us.map((t) => [t.key, t]));
-  const tenorRow = (cnT: NonNullable<Dashboard["yields"]>["cn"][number]) => {
-    const usT = usByKey.get(cnT.key.replace(/^cn/, "us"));
+  const cnKeys = new Set(y.cn.map((t) => t.key));
+  // v2.3 item 15: US-only tenors (2 年) get their own row; tenors one
+  // side does not publish read 「不提供」 instead of a bare dash.
+  const extraRows = y.us.filter((t) => !cnKeys.has(t.key.replace(/^us/, "cn")));
+  const allTenors: { tenor: string; cnT: (typeof y.cn)[number] | null; usT: (typeof y.us)[number] | null }[] = [
+    ...y.cn.map((cnT) => ({ tenor: cnT.tenor, cnT, usT: usByKey.get(cnT.key.replace(/^cn/, "us")) ?? null })),
+    ...extraRows.map((usT) => ({ tenor: usT.tenor, cnT: null, usT })),
+  ].sort((a, b) => tenorYears(a.tenor) - tenorYears(b.tenor));
+  const tenorRow = (row: (typeof allTenors)[number]) => {
+    const { cnT, usT } = row;
+    const pctCell = (t: (typeof y.cn)[number] | (typeof y.us)[number] | null) =>
+      t?.stats ? (
+        <>
+          <div className="whitespace-nowrap">{`历史百分位 ${pctile(t.stats.percentile)} · ${t.stats.label}${valuationGloss(t.stats)}`}</div>
+          <div className="mt-1 w-full">
+            <PctBar percentile={t.stats.percentile} height="h-1.5" invert={t.stats.invert} />
+          </div>
+        </>
+      ) : t ? "—" : "不提供";
+    const valCell = (t: (typeof y.cn)[number] | (typeof y.us)[number] | null) =>
+      t ? (
+        <>
+          <span className="font-medium text-[var(--text)]">{fmt(t.yieldPct, 2)}%</span>{" "}
+          <span className={`text-xs ${moveColor(t.changeBp)}`}>{signed(t.changeBp, 1)}bp</span>
+        </>
+      ) : (
+        <span className="text-[var(--dim)]">不提供</span>
+      );
     return (
-    <tr key={cnT.key} className="border-b border-[var(--border)] last:border-0">
-      <td className="py-2 pr-2 font-medium text-[var(--text)]">{cnT.tenor}</td>
-      <td className="py-2 pr-2 text-right">
-        <span className="font-medium text-[var(--text)]">{fmt(cnT.yieldPct, 2)}%</span>{" "}
-        <span className={`text-xs ${moveColor(cnT.changeBp)}`}>{signed(cnT.changeBp, 1)}bp</span>
-      </td>
-      <td className="py-2 pr-2 text-right text-[var(--dim)]">
-        {cnT.stats ? (
-          <>
-            <div>{`百分位 ${cnT.stats.percentile} · ${cnT.stats.label}${valuationGloss(cnT.stats)}`}</div>
-            <div className="ml-auto mt-1 w-24">
-              <PctBar percentile={cnT.stats.percentile} height="h-1.5" invert={cnT.stats.invert} />
-            </div>
-          </>
-        ) : (
-          "—"
-        )}
-      </td>
-      <td className="py-2 pr-2 text-right">
-        {usT ? (
-          <>
-            <span className="font-medium text-[var(--text)]">{fmt(usT.yieldPct, 2)}%</span>{" "}
-            <span className={`text-xs ${moveColor(usT.changeBp)}`}>{signed(usT.changeBp, 1)}bp</span>
-          </>
-        ) : (
-          <span className="text-[var(--dim)]">—（数据未到）</span>
-        )}
-      </td>
-      <td className="py-2 text-right text-[var(--dim)]">
-        {usT?.stats ? (
-          <>
-            <div>{`百分位 ${usT.stats.percentile} · ${usT.stats.label}${valuationGloss(usT.stats)}`}</div>
-            <div className="ml-auto mt-1 w-24">
-              <PctBar percentile={usT.stats.percentile} height="h-1.5" invert={usT.stats.invert} />
-            </div>
-          </>
-        ) : usT ? (
-          "—"
-        ) : (
-          "—（数据未到）"
-        )}
-      </td>
-    </tr>
+      <tr key={row.tenor} className="border-b border-[var(--border)] last:border-0">
+        <td className="py-2 pr-2 font-medium text-[var(--text)]">{row.tenor}</td>
+        <td className="py-2 pr-2 text-right">{valCell(cnT)}</td>
+        <td className="w-[190px] py-2 pr-2 text-right align-top text-[var(--dim)]">{pctCell(cnT)}</td>
+        <td className="py-2 pr-2 text-right">{valCell(usT)}</td>
+        <td className="w-[190px] py-2 text-right align-top text-[var(--dim)]">{pctCell(usT)}</td>
+      </tr>
     );
   };
   return (
@@ -2134,32 +2434,31 @@ function RateBondsView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
         title="利率债 · 收益率曲线与利差"
 
       />
-      <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
         <div className="mb-2 flex items-baseline justify-between">
-          <span className="text-sm font-medium text-[var(--text)]">中美各期限收益率（{y.date}）</span>
-          <button type="button" onClick={() => goMethod("yieldcurve")} className="py-1 text-xs text-[var(--accent)]">什么是收益率曲线 →</button>
+          <span className="flex items-center gap-1.5 text-sm font-medium text-[var(--text)]">中美各期限收益率（最新交易日 {y.date}）<StaleBadge date={y.date} /></span>
+          <button type="button" onClick={() => goMethod("yieldcurve")} className="py-1 text-xs text-[var(--accent-text)]">什么是收益率曲线 →</button>
         </div>
         {/* 手机端：按期限分行卡片，中美两行上下排，全部列完整可见、无需横向滑动 */}
         <div className="sm:hidden">
-          {y.cn.map((cnT) => {
-            const usT = usByKey.get(cnT.key.replace(/^cn/, "us"));
+          {allTenors.map(({ tenor, cnT, usT }) => {
             return (
-              <div key={cnT.key} className="border-b border-[var(--border)] py-2.5 last:border-0">
-                <div className="text-sm font-semibold text-[var(--text)]">{cnT.tenor}</div>
+              <div key={tenor} className="border-b border-[var(--border)] py-2.5 last:border-0">
+                <div className="text-sm font-semibold text-[var(--text)]">{tenor}</div>
                 <div className="mt-1.5 flex items-baseline justify-between gap-2">
                   <span className="text-xs text-[var(--dim)]">中国国债</span>
                   <span className="text-sm">
-                    <span className="font-medium text-[var(--text)]">{fmt(cnT.yieldPct, 2)}%</span>{" "}
-                    <span className={`text-xs ${moveColor(cnT.changeBp)}`}>{signed(cnT.changeBp, 1)}bp</span>
+                    {cnT ? (<><span className="font-medium text-[var(--text)]">{fmt(cnT.yieldPct, 2)}%</span>{" "}
+                    <span className={`text-xs ${moveColor(cnT.changeBp)}`}>{signed(cnT.changeBp, 1)}bp</span></>) : <span className="text-[var(--dim)]">不提供</span>}
                   </span>
                 </div>
                 <div className="mt-0.5 flex items-baseline justify-between gap-2">
-                  <span className="text-xs text-[var(--dim)]">中国 · 历史位置</span>
+                  <span className="text-xs text-[var(--dim)]">中国 · 历史百分位</span>
                   <span className="text-right text-xs text-[var(--dim)]">
-                    {cnT.stats ? `百分位 ${cnT.stats.percentile} · ${cnT.stats.label}${valuationGloss(cnT.stats)}` : "—"}
+                    {cnT?.stats ? `历史百分位 ${pctile(cnT.stats.percentile)} · ${cnT.stats.label}${valuationGloss(cnT.stats)}` : cnT ? "—" : "不提供"}
                   </span>
                 </div>
-                {cnT.stats ? (
+                {cnT?.stats ? (
                   <div className="mt-1">
                     <PctBar percentile={cnT.stats.percentile} height="h-1.5" invert={cnT.stats.invert} />
                   </div>
@@ -2173,14 +2472,14 @@ function RateBondsView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
                         <span className={`text-xs ${moveColor(usT.changeBp)}`}>{signed(usT.changeBp, 1)}bp</span>
                       </>
                     ) : (
-                      <span className="text-[var(--dim)]">—（数据未到）</span>
+                      <span className="text-[var(--dim)]">不提供</span>
                     )}
                   </span>
                 </div>
                 <div className="mt-0.5 flex items-baseline justify-between gap-2">
-                  <span className="text-xs text-[var(--dim)]">美国 · 历史位置</span>
+                  <span className="text-xs text-[var(--dim)]">美国 · 历史百分位</span>
                   <span className="text-right text-xs text-[var(--dim)]">
-                    {usT?.stats ? `百分位 ${usT.stats.percentile} · ${usT.stats.label}${valuationGloss(usT.stats)}` : usT ? "—" : "—（数据未到）"}
+                    {usT?.stats ? `历史百分位 ${pctile(usT.stats.percentile)} · ${usT.stats.label}${valuationGloss(usT.stats)}` : usT ? "—" : "不提供"}
                   </span>
                 </div>
                 {usT?.stats ? (
@@ -2198,19 +2497,19 @@ function RateBondsView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
               <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
                 <th className="py-1 pr-2 font-normal">期限</th>
                 <th className="py-1 pr-2 text-right font-normal">中国国债</th>
-                <th className="py-1 pr-2 text-right font-normal">中国 · 历史位置</th>
+                <th className="w-[190px] py-1 pr-2 text-right font-normal">中国 · 历史百分位</th>
                 <th className="py-1 pr-2 text-right font-normal">美国国债</th>
-                <th className="py-1 text-right font-normal">美国 · 历史位置</th>
+                <th className="w-[190px] py-1 text-right font-normal">美国 · 历史百分位</th>
               </tr>
             </thead>
-            <tbody>{y.cn.map((cnT) => tenorRow(cnT))}</tbody>
+            <tbody>{allTenors.map((row) => tenorRow(row))}</tbody>
           </table>
         </div>
-        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">中国曲线：中债国债收益率曲线（1/3/7 年取自中债登，5/10/30 年与东财报表交叉核对）；美债仅 2/5/10/30 年四个期限。</p>
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">中国曲线：中债国债收益率曲线（1/3/7 年取自中债登，5/10/30 年与东财报表交叉核对），不提供 2 年期；美债仅 2/5/10/30 年四个期限，其余期限不提供。横轴按期限年数对数定位，中美同期限对齐，缺失断线。</p>
       </div>
 
-      <div className="mt-3 grid gap-3 lg:grid-cols-2">
-        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <div className="mt-3 card-grid cg-lg2">
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
           <div className="mb-1 text-sm font-medium text-[var(--text)]">收益率曲线形状（中国 vs 美国）</div>
           <div className="mb-1 flex gap-4 text-xs text-[var(--dim)]">
             <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-[var(--up)]" />中国国债</span>
@@ -2225,48 +2524,40 @@ function RateBondsView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
             两条线离得越远，中美利差越大；线越平，说明长短期限的利息差越小。
           </div>
         </div>
-        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
           <div className="mb-1 text-sm font-medium text-[var(--text)]">中国 10 年期收益率 · {winLabel}</div>
-          <MiniChart data={y.cn10yChart} color="var(--accent)" />
+          <MiniChart data={y.cn10yChart} color="var(--accent)" unit="%" />
           <div className="mb-3 text-xs text-[var(--dim)]">美国 10 年期收益率 · {winLabel}</div>
-          <MiniChart data={y.us10yChart} color="var(--gold)" />
+          <MiniChart data={y.us10yChart} color="var(--gold)" unit="%" />
         </div>
       </div>
 
       {mainSpreads.length > 0 ? (
         <>
-          <h3 className="mt-6 text-base font-bold text-[var(--text)]">核心利差：期限利差与中美利差</h3>
-          <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <h3 className="mt-4 text-base font-bold text-[var(--text)]">核心利差：期限利差与中美利差</h3>
+          <div className="mt-2 card-grid cg24">
             {mainSpreads.map((s) => (
-              <IndicatorCard key={s.key} ind={s} goMethod={goMethod} />
+              <IndicatorCard key={s.key} ind={s} goMethod={goMethod} fillChart={mainSpreads.some((x) => (x.chart?.length ?? 0) >= 2)} />
             ))}
           </div>
         </>
       ) : null}
 
-      {segSpreads.length > 0 ? (
+      {segSpreads.length > 0 || data.cdbGov ? (
         <>
-          <h3 className="mt-6 text-base font-bold text-[var(--text)]">分段利差：曲线的每一段在说什么</h3>
-          <div className="mt-2 grid gap-3 sm:grid-cols-2">
+          <h3 className="mt-4 text-base font-bold text-[var(--text)]">分段利差与政金债利差：曲线的每一段在说什么</h3>
+          <div className="mt-2 card-grid cg2">
             {segSpreads.map((s) => (
-              <IndicatorCard key={s.key} ind={s} goMethod={goMethod} />
+              <IndicatorCard key={s.key} ind={s} goMethod={goMethod} fillChart={segSpreads.some((x) => (x.chart?.length ?? 0) >= 2)} />
             ))}
-          </div>
-        </>
-      ) : null}
-
-      {data.cdbGov ? (
-        <>
-          <h3 className="mt-6 text-base font-bold text-[var(--text)]">政金债利差：国开债 − 国债</h3>
-          <div className="mt-2 max-w-3xl">
-            <CdbGovSpreadCard block={data.cdbGov} goMethod={goMethod} />
+            {data.cdbGov ? <CdbGovSpreadCard block={data.cdbGov} goMethod={goMethod} /> : null}
           </div>
         </>
       ) : null}
 
       {bondEtfs.length > 0 ? (
         <>
-          <h3 className="mt-6 text-base font-bold text-[var(--text)]">利率债的可交易影子：国债 ETF</h3>
+          <h3 className="mt-4 text-base font-bold text-[var(--text)]">利率债的可交易影子：国债 ETF</h3>
           <InstrumentList instruments={bondEtfs} goMethod={goMethod} />
         </>
       ) : null}
@@ -2285,7 +2576,7 @@ function CreditBondsView({ data, goMethod }: { data: Dashboard; goMethod: (id: s
       {credit.length > 0 ? (
         <InstrumentList instruments={credit} goMethod={goMethod} />
       ) : (
-        <p className="py-10 text-center text-sm text-[var(--dim)]">信用债 ETF 数据尚未拉取到，请点右上角刷新。</p>
+        <div className="mt-3"><EmptyState reason="该模块暂无数据" eta="下次定时刷新后" /></div>
       )}
     </div>
   );
@@ -2293,7 +2584,7 @@ function CreditBondsView({ data, goMethod }: { data: Dashboard; goMethod: (id: s
 
 // ---------------------------------------------------------------------------
 // 央行政策利率公告值：没有稳定的程序化数据源，人工按央行公告录入。
-// 非程序拉取——不随刷新自动更新，央行发布新公告后需人工改这三行。
+// 人工录入，央行新公告后更新。
 // 录入于 2026-11-19，依据见 PBOC_POLICY_SOURCE。
 // ---------------------------------------------------------------------------
 
@@ -2319,11 +2610,11 @@ const PBOC_POLICY_RATES: { label: string; value: string; since: string; note: st
 ];
 
 const PBOC_POLICY_SOURCE =
-  "来源：中国人民银行 2026-10-30《关于进一步优化短端利率调控机制》公告与公开市场业务公告、全国银行间同业拆借中心 2026-10-20 LPR 公布。人工录入于 2026-11-19，非程序拉取，不随刷新自动更新——以央行官网最新公告为准。";
+  "来源：中国人民银行 2026-10-30《关于进一步优化短端利率调控机制》公告与公开市场业务公告、全国银行间同业拆借中心 2026-10-20 LPR 公布。人工录入 2026-11-19 · 以央行官网为准。";
 
 function PbocOpsCard() {
   return (
-    <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+    <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
       <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2">
         <span className="text-sm font-medium text-[var(--text)]">央行操作 · 政策利率公告值</span>
         <span className="rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-xs text-[var(--gold)]">公告值 · 非程序拉取</span>
@@ -2347,13 +2638,13 @@ function PbocOpsCard() {
 /** 国债期货基差占位卡：需要期货 + 现券双边行情，本机源不可达——如实缺位，待源恢复。 */
 function FuturesBasisPlaceholder({ goMethod }: { goMethod: (id: string) => void }) {
   return (
-    <div className="mt-3 rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface)] p-4">
+    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <span className="text-sm font-medium text-[var(--text)]">国债期货基差</span>
         <span className="rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">待源恢复 · 缺位</span>
       </div>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">本机源不可达，暂无数据；源恢复后自动出现。</p>
-      <button type="button" onClick={() => goMethod("futuresbasis")} className="mt-1 py-1 text-xs text-[var(--accent)]">
+      <button type="button" onClick={() => goMethod("futuresbasis")} className="mt-1 py-1 text-xs text-[var(--accent-text)]">
         方法讲解：国债期货基差 →
       </button>
     </div>
@@ -2363,43 +2654,44 @@ function FuturesBasisPlaceholder({ goMethod }: { goMethod: (id: string) => void 
 function MoneyView({ data, goMethod }: { data: Dashboard; goMethod: (id: string) => void }) {
   const winLabel = useWindowLabel();
   const m = data.money;
-  if (!m) return <p className="py-10 text-center text-sm text-[var(--dim)]">资金面数据尚未拉取到，请点右上角刷新。</p>;
+  if (!m) return <div className="mt-3"><EmptyState reason="该模块暂无数据" eta="下次定时刷新后" /></div>;
   // 导语按 DR007 数据有无切换：FR007/FDR007 都在时才宣称含 DR007；缺失时
   // 页面只剩 GC007 回退块，导语必须如实说明当前覆盖口径与 DR007 缺位原因，
   // 不能再写“含 DR007 / 流动性分层利差”（分层利差也要靠这两条线才算得出）。
+  const hasDr007 = m.fr007Chart.length > 1 && m.fdr007Chart.length > 1;
   return (
     <div>
       <SectionHead
         title="资金面 · 回购利率与 SHIBOR"
-
+        desc={hasDr007 ? "含 DR007 与流动性分层" : "DR007 数据未到，暂以 GC007 显示"}
       />
       <PbocOpsCard />
-      <div className="mt-3 grid gap-3 lg:grid-cols-2">
-        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <div className="mt-3 card-grid cg-lg2">
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
           {m.fr007Chart.length > 1 ? (
             <>
               <div className="mb-1 text-sm font-medium text-[var(--text)]">FR007 · 7 天回购定盘利率（全市场）{winLabel}</div>
-              <MiniChart data={m.fr007Chart} color="var(--accent)" />
+              <MiniChart data={m.fr007Chart} color="var(--accent)" unit="%" />
               <div className="mb-3 text-xs text-[var(--dim)]">FDR007 / DR007（存款类机构）{winLabel}</div>
-              <MiniChart data={m.fdr007Chart} color="var(--gold)" />
+              <MiniChart data={m.fdr007Chart} color="var(--gold)" unit="%" />
             </>
           ) : (
             <>
               <div className="mb-1 text-sm font-medium text-[var(--text)]">GC007 · 上交所 7 天质押式回购利率{winLabel}</div>
-              <MiniChart data={m.gc007Chart} color="var(--accent)" />
+              <MiniChart data={m.gc007Chart} color="var(--accent)" unit="%" />
               {m.gc001Chart.length > 1 ? (
                 <>
                   <div className="mb-3 text-xs text-[var(--dim)]">GC001 · 上交所 1 天（隔夜）质押式回购利率{winLabel}</div>
-                  <MiniChart data={m.gc001Chart} color="var(--gold)" />
+                  <MiniChart data={m.gc001Chart} color="var(--gold)" unit="%" />
                 </>
               ) : null}
             </>
           )}
         </div>
-        <ScrollHint className="overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+        <ScrollHint className="overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
           <div className="mb-2 flex items-baseline justify-between">
             <span className="text-sm font-medium text-[var(--text)]">SHIBOR 各期限（{m.date}）</span>
-            <button type="button" onClick={() => goMethod("shibor")} className="py-1 text-xs text-[var(--accent)]">什么是 SHIBOR →</button>
+            <button type="button" onClick={() => goMethod("shibor")} className="py-1 text-xs text-[var(--accent-text)]">什么是 SHIBOR →</button>
           </div>
           {/* M-P1-5b: no min-width below sm — the old min-w-[380px] pushed
               the last column past the phone's edge, clipping the position
@@ -2410,24 +2702,24 @@ function MoneyView({ data, goMethod }: { data: Dashboard; goMethod: (id: string)
               <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
                 <th className="py-1 pr-1 font-normal sm:pr-2">期限</th>
                 <th className="py-1 pr-1 text-right font-normal sm:pr-2">利率</th>
-                <th className="py-1 pr-1 text-right font-normal sm:pr-2">较昨日</th>
-                <th className="py-1 text-right font-normal">历史位置（百分位）</th>
+                <th className="py-1 pr-1 text-right font-normal sm:pr-2">较上一交易日</th>
+                <th className="py-1 text-right font-normal">历史百分位</th>
               </tr>
             </thead>
             <tbody>
               {m.shibor.map((s) => (
                 <tr key={s.key} className="border-b border-[var(--border)] last:border-0">
-                  <td className="py-2 pr-1 font-medium text-[var(--text)] sm:pr-2">{s.tenor}</td>
-                  <td className="py-2 pr-1 text-right font-medium text-[var(--text)] sm:pr-2">{fmt(s.value, 3)}%</td>
-                  <td className={`py-2 pr-1 text-right text-xs sm:pr-2 ${moveColor(s.changeBp)}`}>{signed(s.changeBp, 1)}bp</td>
+                  <td className="py-1 pr-1 font-medium text-[var(--text)] sm:pr-2">{s.tenor}</td>
+                  <td className="py-1 pr-1 text-right font-medium text-[var(--text)] sm:pr-2">{fmt(s.value, 3)}%</td>
+                  <td className={`data-bar py-2 pr-1 text-right text-xs tabular-nums sm:pr-2 ${moveColor(s.changeBp)}`} style={{ "--bar-pct": Math.min(100, Math.abs(s.changeBp) * 4), "--bar-color": s.changeBp >= 0 ? "rgba(246,70,93,.16)" : "rgba(8,153,129,.16)" } as CSSProperties}>{signed(s.changeBp, 1)}bp</td>
                   <td className="py-2 text-right text-[var(--dim)]">
                     {s.stats ? (
                       <>
-                        <div className="whitespace-nowrap">{`百分位 ${s.stats.percentile} · ${s.stats.label}`}</div>
+                        <div className="whitespace-nowrap">{`历史百分位 ${pctile(s.stats.percentile)} · ${s.stats.label}`}</div>
                         <div className="ml-auto mt-1 w-20 sm:w-24">
                           <PctBar percentile={s.stats.percentile} height="h-1.5" />
                         </div>
-                        <div className="whitespace-nowrap text-[11px]">{`${winLabel} · ${s.stats.count} 个交易日`}</div>
+                        <div className="whitespace-nowrap text-xs">{`${winLabel} · ${s.stats.count} 个交易日`}</div>
                       </>
                     ) : "—"}
                   </td>
@@ -2438,14 +2730,22 @@ function MoneyView({ data, goMethod }: { data: Dashboard; goMethod: (id: string)
         </ScrollHint>
       </div>
       {m.cards.length > 0 ? (
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        <div className="mt-3 card-grid cg2">
           {m.cards.map((c) => (
-            <IndicatorCard key={c.key} ind={c} goMethod={goMethod} />
+            <IndicatorCard key={c.key} ind={c} goMethod={goMethod} fillChart={m.cards.some((x) => (x.chart?.length ?? 0) >= 2)} />
           ))}
         </div>
       ) : null}
-      <FuturesBasisPlaceholder goMethod={goMethod} />
-      <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">缺位：央行 OMO 操作量与 MLF 续作规模、国债期货基差、国内通胀预期（无程序化序列）。</p>
+      <div className="mt-3 card-grid cg2">
+        <FuturesBasisPlaceholder goMethod={goMethod} />
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <span className="text-sm font-medium text-[var(--text)]">其他缺位项</span>
+            <span className="rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">无程序化序列</span>
+          </div>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">央行 OMO 操作量与 MLF 续作规模、国内通胀预期暂无程序化序列，如实缺位、不估算；有源后自动补卡。</p>
+        </div>
+      </div>
     </div>
   );
 }
@@ -2454,17 +2754,16 @@ function MoneyView({ data, goMethod }: { data: Dashboard; goMethod: (id: string)
  *  国债期货基差。有程序数据的用活数据，没有的如实标缺位，不估算。 */
 function BondMasterView({ data, goMethod, goTab }: { data: Dashboard; goMethod: (id: string) => void; goTab: (t: BondTab) => void }) {
   const y = data.yields;
-  const cn10 = y?.cn.find((t) => t.tenor === "10 年");
+  const cn10 = y?.cn.find((t) => t.key === "cn10y");
   const credit = data.instruments.filter((i) => i.asset === "credit");
-  const cardCls = "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4";
+  const cardCls = "rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3";
   return (
     <div className="mb-5">
       <h3 className="text-base font-bold text-[var(--text)]">国债视角 · 利率债老手的四张牌</h3>
-      <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="mt-2 card-grid cg24 cg-gap3">
         <div className={cardCls}>
-          <div className="flex items-baseline justify-between gap-2">
+          <div className="flex h-6 items-baseline justify-between gap-2">
             <span className="text-sm font-medium text-[var(--text)]">① 利率路径</span>
-            <button type="button" onClick={() => goTab("rate")} className="py-1 text-xs text-[var(--accent)]">利率债页 →</button>
           </div>
           {cn10 ? (
             <>
@@ -2473,17 +2772,18 @@ function BondMasterView({ data, goMethod, goTab }: { data: Dashboard; goMethod: 
                 <span className={`ml-2 align-middle text-xs font-normal ${moveColor(cn10.changeBp)}`}>{signed(cn10.changeBp, 1)}bp</span>
               </div>
               <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-                {y ? `数据日期 ${y.date}。` : ""}{cn10.stats ? `处在统计窗口的百分位 ${cn10.stats.percentile}（${cn10.stats.label}）。` : ""}
+                {y ? `数据日期 ${y.date}。` : ""}{cn10.stats ? `处在统计窗口的百分位 ${pctile(cn10.stats.percentile)}（${cn10.stats.label}）。` : ""}
               </p>
+              {cn10.stats ? <div className="mt-2"><PctBar percentile={cn10.stats.percentile} height="h-1.5" invert={cn10.stats.invert} /></div> : null}
             </>
           ) : (
-            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">收益率数据尚未拉取到——点右上角刷新后这里会出现 10 年国债的最新值与历史百分位。</p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">暂无数据</p>
           )}
+          <button type="button" onClick={() => goTab("rate")} className="mt-auto pt-2 text-left text-xs text-[var(--accent-text)]">利率债页 →</button>
         </div>
         <div className={cardCls}>
-          <div className="flex items-baseline justify-between gap-2">
+          <div className="flex h-6 items-baseline justify-between gap-2">
             <span className="text-sm font-medium text-[var(--text)]">② 信用利差</span>
-            <button type="button" onClick={() => goTab("credit")} className="py-1 text-xs text-[var(--accent)]">信用债页 →</button>
           </div>
           {credit.length > 0 ? (
             <>
@@ -2502,11 +2802,12 @@ function BondMasterView({ data, goMethod, goTab }: { data: Dashboard; goMethod: 
               </div>
             </>
           ) : (
-            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">信用债 ETF 数据尚未拉取到——点右上角刷新后这里会出现三只信用 ETF 相对国债的强弱。</p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">暂无数据</p>
           )}
+          <button type="button" onClick={() => goTab("credit")} className="mt-auto pt-2 text-left text-xs text-[var(--accent-text)]">信用债页 →</button>
         </div>
         <div className={cardCls}>
-          <div className="flex items-baseline justify-between gap-2">
+          <div className="flex h-6 items-baseline justify-between gap-2">
             <span className="text-sm font-medium text-[var(--text)]">③ 央行操作</span>
             <span className="rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-xs text-[var(--gold)]">公告值 · 非程序拉取</span>
           </div>
@@ -2516,16 +2817,17 @@ function BondMasterView({ data, goMethod, goTab }: { data: Dashboard; goMethod: 
             <div>LPR：1 年 <span className="font-bold">3.00%</span> · 5 年以上 <span className="font-bold">3.50%</span>（2026-10-20 公布）</div>
           </div>
           <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
-            人工按央行公告录入于 2026-11-19，不随刷新更新。
+            央行公告 · 2026-11-19
           </p>
-          <button type="button" onClick={() => goTab("money")} className="py-1 text-xs text-[var(--accent)]">资金面页看公告全文 →</button>
+          <button type="button" onClick={() => goTab("money")} className="mt-auto pt-2 text-left text-xs text-[var(--accent-text)]">资金面页看公告全文 →</button>
         </div>
-        <div className="rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface)] p-4">
-          <div className="flex items-baseline justify-between gap-2">
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className="flex h-6 items-baseline justify-between gap-2">
             <span className="text-sm font-medium text-[var(--text)]">④ 国债期货基差</span>
-            <span className="rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">待源恢复 · 缺位</span>
+            <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">待源恢复 · 缺位</span>
           </div>
-          <button type="button" onClick={() => goMethod("futuresbasis")} className="mt-1 py-1 text-xs text-[var(--accent)]">
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">期货与现券双边行情源未恢复，2/5/10/30 年期基差与 IRR 暂缺位；源恢复后自动补上，不估算。</p>
+          <button type="button" onClick={() => goMethod("futuresbasis")} className="mt-auto pt-2 text-left text-xs text-[var(--accent-text)]">
             方法讲解：国债期货基差 →
           </button>
         </div>
@@ -2543,8 +2845,8 @@ function BondsModule({ data, goMethod }: { data: Dashboard; goMethod: (id: strin
   ];
   return (
     <section>
-      <p className="mb-2 text-[11px] text-[var(--dim)]">
-        本模块数据更新于：收益率 {stageTimeText(data.stages, "yields")} · 资金面 {stageTimeText(data.stages, "money")} · 行情序列 {stageTimeText(data.stages, "prices")}
+      <p className="mb-2 text-xs text-[var(--dim)]">
+        数据更新于：收益率 {stageTimeText(data.stages, "yields")} · 资金面 {stageTimeText(data.stages, "money")} · 行情序列 {stageTimeText(data.stages, "prices")}
       </p>
       <BondMasterView data={data} goMethod={goMethod} goTab={setTab} />
       <div className="mb-4 flex gap-1.5" role="tablist" aria-label="债券子模块">
@@ -2555,7 +2857,7 @@ function BondsModule({ data, goMethod }: { data: Dashboard; goMethod: (id: strin
             role="tab"
             aria-selected={tab === t.id}
             onClick={() => setTab(t.id)}
-            className={`rounded-full px-4 py-2 text-sm font-medium ${
+            className={`rounded-md px-4 py-2 text-sm font-medium ${
               tab === t.id
                 ? "bg-[var(--accent)] text-white"
                 : "bg-[var(--chip-bg)] text-[var(--chip-text)]"
@@ -2590,7 +2892,7 @@ function toneChip(tone: string): string {
     case "reduce":
       return "bg-[var(--gold)]/20 text-[var(--gold)]";
     case "avoid":
-      return "bg-[var(--down)] text-white";
+      return "bg-[var(--avoid)] text-[#1a1200]";
     default:
       return "bg-[var(--border)]/70 text-[var(--text)]";
   }
@@ -2604,7 +2906,7 @@ function toneBarColor(tone: string): string {
     case "reduce":
       return "var(--gold)";
     case "avoid":
-      return "var(--down)";
+      return "var(--avoid)";
     default:
       return "var(--dim)";
   }
@@ -2618,40 +2920,53 @@ function toneTextClass(tone: string): string {
     case "reduce":
       return "font-semibold text-[var(--gold)]";
     case "avoid":
-      return "font-semibold text-[var(--down)]";
+      return "font-semibold text-[var(--avoid)]";
     default:
       return "font-semibold";
   }
 }
 
-function SignalsView({ data }: { data: Dashboard }) {
+/** Shape+text dual encoding: colour alone must never carry the verdict
+ *  (回避 orange vs 跌 green was the confusable pair). */
+function toneMark(tone: string): string {
+  switch (tone) {
+    case "buy": case "add": return "▲";
+    case "reduce": return "▽";
+    case "avoid": return "▼";
+    default: return "●";
+  }
+}
+
+function SignalsView({ data, goMethod }: { data: Dashboard; goMethod: (id: string) => void }) {
   const groups: string[] = [];
   for (const s of data.signals) if (!groups.includes(s.group)) groups.push(s.group);
   return (
     <section>
-      <SectionHead
-        title="决策信号 · 规则打分，不是拍脑袋"
-
-      />
+      <div className="flex items-baseline justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <SectionHead title="决策信号" desc={`规则打分 · 非预测 · ${signalCountText(data.signals)}`} />
+        </div>
+        <button type="button" onClick={() => goMethod("signalrules")} className="shrink-0 py-1 text-xs text-[var(--accent-text)]">信号规则怎么算 →</button>
+      </div>
       {data.signals.length === 0 ? (
-        <p className="py-10 text-center text-sm text-[var(--dim)]">信号数据尚未生成，请点右上角刷新。</p>
+        <div className="mt-3"><EmptyState reason="信号暂无结果" eta="下次定时刷新后" /></div>
       ) : (
         groups.map((g) => (
           <div key={g} className="mt-4">
             <h3 className="text-sm font-semibold tracking-wide text-[var(--dim)]">{g}</h3>
-            <div className="mt-2 grid gap-2 lg:grid-cols-2">
+            <div className="mt-2 card-grid cg-sm3">
               {data.signals
                 .filter((s) => s.group === g)
                 .map((s) =>
                   s.missing ? (
-                    <article key={s.key} aria-label={`${s.name}：数据未到`} className="rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 p-3">
+                    <article key={s.key} aria-label={`${s.name}：数据未到`} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-serif-sc text-base font-bold text-[var(--text)]">{s.name}</span>
                         <span className="rounded-full bg-[var(--border)]/70 px-2.5 py-0.5 text-sm font-semibold text-[var(--dim)]">数据未到 · 暂无结论</span>
                       </div>
                       <p className="mt-2 text-sm font-medium leading-relaxed text-[var(--text)]">{s.headline}</p>
-                      <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{s.missing}</p>
-                      <p className="mt-2 border-t border-[var(--border)] pt-2 text-xs leading-relaxed text-[var(--dim)]">
+                      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{s.missing}</p>
+                      <p className="mt-auto border-t border-[var(--border)] pt-2 text-xs leading-relaxed text-[var(--dim)]">
                         <span className="font-medium text-[var(--text)]">这段时间怎么办：</span>
                         {s.caution}
                       </p>
@@ -2663,33 +2978,40 @@ function SignalsView({ data }: { data: Dashboard }) {
                         <span className="text-xs text-[var(--dim)]">{s.date}</span>
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-2">
-                        <span className={`rounded-full px-2.5 py-0.5 text-sm font-semibold ${toneChip(s.tone)}`}>{s.verdict}</span>
+                        <span className={`rounded-md px-2.5 py-0.5 text-sm font-semibold ${toneChip(s.tone)}`}>{toneMark(s.tone)} {s.verdict}</span>
                         <span className="text-sm text-[var(--text)]">
                           综合分 <span className="font-semibold">{s.score > 0 ? `+${s.score}` : s.score}</span>
                           <span className="text-[var(--dim)]"> / 5</span>
                         </span>
                       </div>
-                      <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--border)]" role="img" aria-label={`综合分 ${s.score}，范围 -5 到 5`}>
+                      <div className="relative mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--border)]" role="img" aria-label={`综合分 ${s.score}，范围 -5 到 5，0 为中心`}>
+                        <div aria-hidden className="absolute inset-y-0 w-px bg-[var(--text)]/70" style={{ left: "50%" }} />
                         <div
-                          className="h-full rounded-full"
+                          className="absolute inset-y-0 rounded-full"
                           style={{
-                            width: `${Math.min(100, Math.max(0, ((s.score + 5) / 10) * 100))}%`,
+                            left: s.score >= 0 ? "50%" : `${50 - (Math.min(5, Math.abs(s.score)) / 10) * 100}%`,
+                            width: `${Math.max(s.score === 0 ? 0 : 1.5, (Math.min(5, Math.abs(s.score)) / 10) * 100)}%`,
                             background: toneBarColor(s.tone),
                           }}
                         />
                       </div>
-                      <p className="mt-2 text-sm font-medium leading-relaxed text-[var(--text)]">{s.headline}</p>
+                      <div aria-hidden className="flex justify-between text-xs text-[var(--dim)]"><span>-5 回避</span><span>0</span><span>+5 买入</span></div>
+                      <p className="mt-2 min-h-[44px] text-sm font-medium leading-relaxed text-[var(--text)]">{s.headline}</p>
                       {/* r6 O1: mini percentile bar under a headline that
                           itself carries the percentile reading （中国国债 /
                           A股风格） — same computed value the headline text
                           prints, supplied by the server as headlineBar. */}
-                      {s.headlineBar ? (
-                        <div className="mt-1.5">
-                          <PctBar percentile={s.headlineBar.pct} height="h-1.5" invert={s.headlineBar.invert} />
-                        </div>
-                      ) : null}
-                      <ul className="mt-2 list-none space-y-1 text-sm leading-relaxed text-[var(--dim)]">
+                      {/* v2.6: percentile bar row reserved on every card */}
+                      <div className="mt-1.5 h-[23px]">
+                        {s.headlineBar ? <PctBar percentile={s.headlineBar.pct} height="h-1.5" invert={s.headlineBar.invert} /> : null}
+                      </div>
+                      <div aria-hidden className="mt-auto min-h-2" />
+                      <details>
+                        <summary className="cursor-pointer py-1 text-xs font-medium text-[var(--accent-text)]">因子明细（{s.basis.filter((b) => b.trim() && !s.headline.includes(b.trim().slice(0, 12))).length} 条）▸</summary>
+                      <ul className="mt-1 list-none space-y-1 text-sm leading-relaxed text-[var(--dim)]">
                         {s.basis.map((b, i) => {
+                          // v2.3 item 10: drop basis lines that repeat the headline summary
+                          if (b.trim() && s.headline.includes(b.trim().slice(0, 12))) return null;
                           const bar = s.basisBars[i];
                           return (
                             <li key={i}>
@@ -2707,7 +3029,8 @@ function SignalsView({ data }: { data: Dashboard }) {
                           );
                         })}
                       </ul>
-                      <p className="mt-2 border-t border-[var(--border)] pt-2 text-xs leading-relaxed text-[var(--dim)]">
+                      </details>
+                      <p className="mt-2 min-h-[60px] border-t border-[var(--border)] pt-2 text-xs leading-relaxed text-[var(--dim)]">
                         <span className="font-medium text-[var(--text)]">失效 / 风控：</span>
                         {s.caution}
                       </p>
@@ -2738,7 +3061,7 @@ type BtSignalRow = NonNullable<Dashboard["bottomTop"]>["signals"][number];
 function BtStatusChip({ row }: { row: BtSignalRow }) {
   if (row.triggered === null) {
     return (
-      <span className="inline-block rounded-full border border-dashed border-[var(--border)] px-2.5 py-0.5 text-xs font-semibold text-[var(--dim)]">
+      <span className="inline-block rounded-full border border-[var(--border)] px-2.5 py-0.5 text-xs font-semibold text-[var(--dim)]">
         暂无数据
       </span>
     );
@@ -2752,7 +3075,7 @@ function BtStatusChip({ row }: { row: BtSignalRow }) {
   }
   return (
     <span
-      className="inline-block rounded-full px-2.5 py-0.5 text-xs font-semibold text-white"
+      className="inline-block rounded-md px-2.5 py-0.5 text-xs font-semibold text-white"
       style={{ background: row.side === "bottom" ? "var(--down)" : "var(--up)" }}
     >
       已触发
@@ -2764,7 +3087,7 @@ function BtSignalTable({ title, rows }: { title: string; rows: BtSignalRow[] }) 
   return (
     <div className="mt-5">
       <h3 className="text-sm font-semibold tracking-wide text-[var(--dim)]">{title}</h3>
-      <ScrollHint className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <ScrollHint className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
         <table className="w-full min-w-[680px] text-sm">
           <thead>
             <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
@@ -2843,7 +3166,7 @@ function BtBacktestTable({ title, rows }: { title: string; rows: BtBacktestRow[]
   return (
     <div className="mt-4">
       <h4 className="text-sm font-semibold text-[var(--text)]">{title}</h4>
-      <ScrollHint className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <ScrollHint className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
         <table className="w-full min-w-[720px] text-sm">
           <thead>
             <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
@@ -2861,7 +3184,7 @@ function BtBacktestTable({ title, rows }: { title: string; rows: BtBacktestRow[]
                 <td className="py-2 pr-2 whitespace-nowrap text-[var(--text)]">
                   {r.threshold}
                   {r.adopted ? (
-                    <span className="ml-2 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-semibold text-white">现行分区线</span>
+                    <span className="ml-2 rounded-full bg-[var(--accent)] px-2 py-0.5 text-xs font-semibold text-white">现行分区线</span>
                   ) : null}
                   {r.never ? <span className="ml-2 text-xs text-[var(--dim)]">26 年未出现</span> : null}
                 </td>
@@ -2881,7 +3204,7 @@ function BtBacktestTable({ title, rows }: { title: string; rows: BtBacktestRow[]
 
 function BtBacktestSection() {
   return (
-    <div className="mt-6">
+    <div className="mt-4">
       <h3 className="text-sm font-semibold tracking-wide text-[var(--dim)]">回测 · 分区阈值是怎么定的（2000–2026）</h3>
       <div className="mt-2 space-y-2 text-sm leading-relaxed text-[var(--text)]">
         <p>
@@ -2926,7 +3249,7 @@ function BottomTopView({ data }: { data: Dashboard }) {
     return (
       <section>
         <SectionHead title="抄底逃顶 · 美股" />
-        <p className="py-10 text-center text-sm text-[var(--dim)]">指数数据尚未生成，请点右上角刷新。</p>
+        <div className="mt-3"><EmptyState reason="该模块暂无数据" eta="下次定时刷新后" /></div>
       </section>
     );
   }
@@ -2938,14 +3261,14 @@ function BottomTopView({ data }: { data: Dashboard }) {
     <section>
       <SectionHead title="抄底逃顶 · 美股" />
       {/* 1 — composite gauge */}
-      <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <span className="text-sm text-[var(--dim)]">综合指数</span>
           <span className="font-serif-sc text-4xl font-black text-[var(--text)]">
             {bt.composite != null ? (bt.composite > 0 ? `+${bt.composite}` : `${bt.composite}`) : "暂无数据"}
           </span>
           <span
-            className="rounded-full px-2.5 py-0.5 text-sm font-semibold text-white"
+            className="rounded-md px-2.5 py-0.5 text-sm font-semibold text-white"
             style={{
               background:
                 bt.zone === "bottom" ? "var(--down)" : bt.zone === "top" ? "var(--up)" : "var(--dim)",
@@ -2954,19 +3277,24 @@ function BottomTopView({ data }: { data: Dashboard }) {
             {zoneLabel}
           </span>
         </div>
+        {pos != null && bt.composite != null ? (
+          <div className="relative mt-3 h-6" aria-hidden>
+            <span className="absolute -translate-x-1/2 rounded-md bg-[var(--text)] px-2 py-0.5 text-xs font-bold tabular-nums text-[var(--bg)]" style={{ left: `${Math.min(96, Math.max(4, pos))}%` }}>{bt.composite > 0 ? `+${bt.composite}` : bt.composite}</span>
+          </div>
+        ) : null}
         <div
-          className="relative mt-3 h-10 w-full overflow-hidden rounded-lg border border-[var(--border)]"
+          className="relative mt-1 h-10 w-full overflow-hidden rounded-md border border-[var(--border)]"
           role="img"
           aria-label={bt.composite != null ? `综合指数 ${bt.composite}，位于${zoneLabel}` : "综合指数暂无数据"}
         >
           <div className="absolute inset-y-0 left-0 flex items-center justify-center" style={{ width: "25%", background: "var(--down)", opacity: 0.8 }}>
-            <span className="px-1 text-center text-[11px] font-bold leading-tight text-white">抄底区 ≤ −50</span>
+            <span className="px-1 text-center text-xs font-bold leading-tight text-white">抄底区 ≤ −50</span>
           </div>
           <div className="absolute inset-y-0 flex items-center justify-center" style={{ left: "25%", width: "40%", background: "var(--surface-2)" }}>
-            <span className="text-[11px] font-semibold text-[var(--dim)]">中性</span>
+            <span className="text-xs font-semibold text-[var(--dim)]">中性</span>
           </div>
           <div className="absolute inset-y-0 right-0 flex items-center justify-center" style={{ width: "35%", background: "var(--up)", opacity: 0.8 }}>
-            <span className="px-1 text-center text-[11px] font-bold leading-tight text-white">逃顶区 ≥ +30</span>
+            <span className="px-1 text-center text-xs font-bold leading-tight text-white">逃顶区 ≥ +30</span>
           </div>
           {pos != null ? (
             <div
@@ -2976,7 +3304,7 @@ function BottomTopView({ data }: { data: Dashboard }) {
             />
           ) : null}
         </div>
-        <div className="relative mt-1 h-4 text-[10px] text-[var(--dim)]" aria-hidden>
+        <div className="relative mt-1 h-4 text-xs text-[var(--dim)]" aria-hidden>
           <span className="absolute left-0">−100</span>
           <span className="absolute" style={{ left: "25%", transform: "translateX(-50%)" }}>−50</span>
           <span className="absolute" style={{ left: "50%", transform: "translateX(-50%)" }}>0</span>
@@ -3001,7 +3329,7 @@ function BottomTopView({ data }: { data: Dashboard }) {
       </div>
       {/* 2 — core-three resonance badge */}
       <div
-        className={`mt-4 rounded-[var(--radius)] border p-4 ${
+        className={`mt-4 rounded-[var(--radius)] border p-3 ${
           bt.resonance.all
             ? "border-[var(--down)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
             : "border-[var(--border)] bg-[var(--surface-2)]/60"
@@ -3009,7 +3337,7 @@ function BottomTopView({ data }: { data: Dashboard }) {
       >
         <div className="flex flex-wrap items-center gap-2">
           <span
-            className="rounded-full px-2.5 py-0.5 text-sm font-semibold text-white"
+            className="rounded-md px-2.5 py-0.5 text-sm font-semibold text-white"
             style={{ background: bt.resonance.all ? "var(--down)" : "var(--dim)" }}
           >
             {bt.resonance.all ? "三信号共振 · 抄底关注" : `核心三信号 ${coreHit}/3`}
@@ -3037,7 +3365,7 @@ function BottomTopView({ data }: { data: Dashboard }) {
       {bt.history.length >= 2 ? (
         <div className="mt-5">
           <h3 className="text-sm font-semibold tracking-wide text-[var(--dim)]">历史曲线 · 近 2 年综合指数</h3>
-          <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+          <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
             <SvgLineChart
               labels={bt.history.map((h) => h.date)}
               series={[{ name: "综合指数", color: "var(--accent)", values: bt.history.map((h) => h.composite) }]}
@@ -3068,9 +3396,12 @@ function BottomTopView({ data }: { data: Dashboard }) {
         </div>
       ) : null}
       {/* 5 — backtest (v121): how the −50 / +30 zone lines were calibrated */}
-      <BtBacktestSection />
+      <details className="mt-4">
+        <summary className="cursor-pointer py-1 text-sm font-medium text-[var(--accent-text)]">回测校准（-50 / +30 区线怎么来的）▸</summary>
+        <BtBacktestSection />
+      </details>
       {/* 6 — method / limits footer */}
-      <div className="mt-6 space-y-2 text-xs leading-relaxed text-[var(--dim)]">
+      <div className="mt-4 space-y-2 text-xs leading-relaxed text-[var(--dim)]">
         <p>
           读法：抄底得分 = 已触发的抄底信号占可用信号的比例（0–100），逃顶得分同理，综合指数 = 逃顶得分 − 抄底得分。越靠左，恐慌与超卖信号越密集；越靠右，贪婪与过热信号越密集。信号是同一时点的截面快照：极端读数可以持续数周、甚至变得更极端，历史回测不等于未来。
         </p>
@@ -3105,7 +3436,7 @@ function AiHwCardChart({ seriesKey, points }: { seriesKey: string; points: numbe
       {chart.length >= 2 ? (
         <>
           <MiniChart data={chart} color="var(--accent)" />
-          <div className="mt-1 flex justify-between text-[11px] text-[var(--dim)]">
+          <div className="mt-1 flex justify-between text-xs text-[var(--dim)]">
             <span>
               {chart[0]?.d} 至 {chart[chart.length - 1]?.d}
             </span>
@@ -3114,7 +3445,7 @@ function AiHwCardChart({ seriesKey, points }: { seriesKey: string; points: numbe
         </>
       ) : (
         <div
-          className="flex h-[120px] w-full items-center justify-center px-3 text-center text-[11px] leading-relaxed text-[var(--dim)]"
+          className="chart-frame flex w-full items-center justify-center px-3 text-center text-xs leading-relaxed text-[var(--dim)]"
           aria-hidden
         >
           {chartQ.isError ? "走势图读取失败" : points >= 2 ? "走势图加载中…" : `已积累 ${points} 个每日快照，满 2 个点后开始画线`}
@@ -3126,15 +3457,16 @@ function AiHwCardChart({ seriesKey, points }: { seriesKey: string; points: numbe
 
 function AiAccumChip({ points }: { points: number }) {
   return points < 8 ? (
-    <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-[11px] text-[var(--dim)]">积累中 {points}/8</span>
+    <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">样本积累中 {points}/8</span>
   ) : (
-    <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-[11px] text-[var(--dim)]">已积累 {points} 个快照</span>
+    <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">已积累 {points} 个快照</span>
   );
 }
 
 function AiSpotCard({ spot }: { spot: AiSpotRow }) {
+  const isBreadth = spot.key === "storage_breadth";
   return (
-    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h3 className="font-serif-sc text-lg font-bold text-[var(--text)]">{spot.name}</h3>
@@ -3142,13 +3474,13 @@ function AiSpotCard({ spot }: { spot: AiSpotRow }) {
         </div>
         <div className="text-right">
           <div className="font-serif-sc text-2xl font-bold leading-none text-[var(--text)]">
-            {spot.value != null ? `$${fmt(spot.value, 2)}` : "暂无数据"}
-            {spot.value != null ? <span className="ml-1 text-xs font-normal text-[var(--dim)]">{spot.unit}</span> : null}
+            {isBreadth ? (spot.changePct != null ? `${signed(spot.changePct, 2)}%` : "暂无数据") : spot.value != null ? `$${fmt(spot.value, 2)}` : "暂无数据"}
+            {!isBreadth && spot.value != null ? <span className="ml-1 text-xs font-normal text-[var(--dim)]">{spot.unit}</span> : null}
           </div>
           <div className={`mt-1 text-sm font-medium ${spot.changePct != null ? moveColor(spot.changePct) : "text-[var(--dim)]"}`}>
             {spot.changePct != null ? (
               <>
-                {signed(spot.changePct, 2)}% <span className="font-normal text-[var(--dim)]">· 较上一快照</span>
+                {isBreadth ? "五规格等权平均" : `${signed(spot.changePct, 2)}%`} <span className="font-normal text-[var(--dim)]">· 较上一快照</span>
               </>
             ) : (
               "—"
@@ -3158,22 +3490,25 @@ function AiSpotCard({ spot }: { spot: AiSpotRow }) {
       </div>
       <div className="mt-2 flex flex-wrap gap-1.5">
         <AiAccumChip points={spot.points} />
-        <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-[11px] text-[var(--dim)]">
+        <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">
           {spot.reportedDate ? `报价日 ${spot.reportedDate}` : spot.date ? `抓取日 ${spot.date}` : "尚未抓取"}
         </span>
+        <StaleBadge date={spot.reportedDate || spot.date} />
         {spot.reportedDate && spot.date ? (
-          <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-[11px] text-[var(--dim)]">快照日 {spot.date}</span>
+          <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">快照日 {spot.date}</span>
         ) : null}
       </div>
       <AiHwCardChart seriesKey={spot.key} points={spot.points} />
-      <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">来源：memoryindex.io（转载 DRAMeXchange · TrendForce 现货板）</p>
+      {spot.pricePerGB != null ? <p className="mt-2 text-xs text-[var(--dim)]">折合每 GB 约 <span className="font-medium text-[var(--text)]">${fmt(spot.pricePerGB, 2)}</span>（{spot.capacityGb}Gb = {spot.capacityGB}GB，跨规格比较用这个）{spot.unitNote ? ` · ${spot.unitNote}` : ""}</p> : spot.unitNote ? <p className="mt-2 text-xs text-[var(--dim)]">{spot.unitNote}</p> : null}
+      {spot.lagLabel ? <p className="mt-1 text-xs text-[var(--dim)]">{spot.lagLabel}</p> : null}
+      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">来源：memoryindex.io（转载 DRAMeXchange · TrendForce 现货板）</p>
     </article>
   );
 }
 
 function AiGpuCard({ gpu }: { gpu: AiGpuRow }) {
   return (
-    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h3 className="font-serif-sc text-lg font-bold text-[var(--text)]">{gpu.name}</h3>
@@ -3198,34 +3533,400 @@ function AiGpuCard({ gpu }: { gpu: AiGpuRow }) {
       <div className="mt-2 flex flex-wrap gap-1.5">
         <AiAccumChip points={gpu.points} />
         {gpu.date ? (
-          <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-[11px] text-[var(--dim)]">快照日 {gpu.date}</span>
+          <span className="inline-block rounded-full bg-[var(--border)]/60 px-2 py-0.5 text-xs text-[var(--dim)]">快照日 {gpu.date}</span>
         ) : null}
       </div>
       <AiHwCardChart seriesKey={gpu.key} points={gpu.points} />
-      <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
         口径：NowInStock.net 追踪的美国零售报价中、当前在售（In Stock）报价的最低值
         {gpu.offers != null ? `（最新快照共 ${gpu.offers} 条在售报价${gpu.retailer ? `，最低来自 ${gpu.retailer}` : ""}）` : ""}；街价因渠道而异。
       </p>
-      <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">来源：NowInStock.net（追踪 Newegg、Amazon、B&amp;H 等美国零售商报价）</p>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">来源：NowInStock.net（追踪 Newegg、Amazon、B&amp;H 等美国零售商报价）</p>
     </article>
   );
 }
 
 function AiHbmCard({ h }: { h: AiHw["hbm"][number] }) {
   return (
-    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h3 className="font-serif-sc text-lg font-bold text-[var(--text)]">{h.name}</h3>
           <div className="text-xs text-[var(--dim)]">{h.spec}</div>
         </div>
-        <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-[11px] font-medium leading-tight text-[var(--gold)]">{h.kind}</span>
+        <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-xs font-medium leading-tight text-[var(--gold)]">{h.kind}</span>
       </div>
       <div className="mt-2 font-serif-sc text-2xl font-bold leading-none text-[var(--text)]">{h.priceText}</div>
       <div className="mt-1 text-xs text-[var(--dim)]">{h.dateText}</div>
       <p className="mt-2 text-sm leading-relaxed text-[var(--text)]">{h.note}</p>
-      <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">来源：{h.source}</p>
+      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">来源：{h.source}</p>
     </article>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 板块估值 (v126) — 11 S&P 500 sectors, each judged ONLY against its own
+// history: TTM PE (Siblis, monthly) + forward PE (FactSet, weekly,
+// reused from the sec_* cards' fwdPe) + earnings growth, because a PE
+// is meaningless without its denominator. The cheap/expensive chip
+// reads the sector's own forward-PE percentile only — never price,
+// never a cross-sector PE ranking. Real estate carries no chip: PE
+// is meaningless for REITs (depreciation is a non-cash expense).
+// ---------------------------------------------------------------------------
+
+type SectorValuation = Dashboard["sectorValuation"];
+type SvSector = SectorValuation["sectors"][number];
+type SvFwdPe = NonNullable<SvSector["fwdPe"]>;
+
+const svPct = (v: number | null | undefined): string => (v == null ? "—" : `${v >= 0 ? "+" : ""}${fmt(v, 1)}%`);
+
+/** Signal from the sector's OWN forward-PE percentile (valuation
+ *  percentile, not price). Below the 8-row floor there is no signal,
+ *  only the accumulating count — same rule as every other PE block. */
+function svSignal(fwdPe: SvFwdPe | null): { text: string; cls: string } | null {
+  if (!fwdPe) return null;
+  if (fwdPe.percentile == null) return { text: `样本积累中 ${fwdPe.n}/8（满8笔显示百分位）`, cls: "bg-[var(--border)]/60 text-[var(--dim)]" };
+  if (fwdPe.percentile <= 20) return { text: "处历史低位 · 仅供参考", cls: "bg-[var(--accent)]/15 text-[var(--accent-text)]" };
+  if (fwdPe.percentile >= 80) return { text: "处历史高位 · 仅供参考", cls: "bg-[var(--gold)]/20 text-[var(--gold)]" };
+  return { text: "居中 · 仅供参考", cls: "bg-[var(--border)]/60 text-[var(--dim)]" };
+}
+
+function SvMiniLine({ sector }: { sector: SvSector }) {
+  const pts: { d: string; v: number | null }[] = sector.yearend.map((p) => ({ d: p.d.slice(0, 4), v: p.v }));
+  if (sector.monthly) pts.push({ d: sector.monthly.date.slice(0, 7), v: sector.monthly.trailingPe });
+  if (pts.filter((p) => p.v != null).length < 2) return null;
+  const hasNegative = sector.yearend.some((p) => p.v == null);
+  return (
+    <div className="mt-3">
+      <div className="h-[64px] w-full" aria-hidden>
+        <SvgLineChart
+          labels={pts.map((p) => p.d)}
+          series={[{ color: "var(--accent)", dot: true, values: pts.map((p) => p.v) }]}
+          height={64}
+          yFormat={(v) => fmt(v, 0)}
+          valueFormat={(v) => `${fmt(v, 2)} 倍`}
+          hLines={sector.mean10y != null ? [{ v: sector.mean10y, label: `10 年均值 ${fmt(sector.mean10y, 2)}` }] : []}
+        />
+      </div>
+      <div className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        TTM PE 年终值（{sector.yearend[0]?.d.slice(0, 4) ?? ""}–{sector.yearend[sector.yearend.length - 1]?.d.slice(0, 4) ?? ""}）+ 最新月末点 · 虚线为 10 年均值（年终值平均）
+        {hasNegative ? "；断点处该年 TTM PE 为负值，已剔除" : ""}
+      </div>
+    </div>
+  );
+}
+
+function SvSectorCard({ sector }: { sector: SvSector }) {
+  const m = sector.monthly;
+  const f = sector.fwdPe;
+  const isReit = sector.key === "xlre";
+  const sig = isReit ? null : svSignal(f);
+  return (
+    <article className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[var(--shadow-card)]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-serif-sc text-base font-bold text-[var(--text)]">
+          {sector.name}
+          <span className="ml-1.5 text-xs font-normal uppercase text-[var(--dim)]">{sector.key}</span>
+        </h3>
+        {sig ? (
+          <span className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium ${sig.cls}`}>{sig.text}</span>
+        ) : null}
+      </div>
+      {isReit ? (
+        <p className="mt-2 text-xs text-[var(--dim)]">REITs：不显示 PE 信号（口径见区头说明）</p>
+      ) : null}
+      {m ? (
+        <>
+          <div className={`mt-3 grid gap-2 ${f ? "grid-cols-2" : "grid-cols-1"}`}>
+            <div>
+              <div className="text-xs leading-snug text-[var(--dim)]">TTM PE · Siblis 月末 {m.date}</div>
+              <div className="mt-0.5 text-xl font-semibold text-[var(--text)]">
+                {m.trailingPe != null ? `${fmt(m.trailingPe, 2)} 倍` : "负值"}
+              </div>
+            </div>
+            {f ? (
+            <div>
+              <div className="text-xs leading-snug text-[var(--dim)]">前瞻 PE · FactSet {f.date}</div>
+              <div className="mt-0.5 text-xl font-semibold text-[var(--text)]">{fmt(f.value, 2)} 倍</div>
+            </div>
+            ) : null}
+          </div>
+          {f ? (
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+              {f.avg5 != null ? `5 年均值 ${fmt(f.avg5, 2)} 倍` : ""}
+              {f.avg5 != null && f.avg10 != null ? " · " : ""}
+              {f.avg10 != null ? `10 年均值 ${fmt(f.avg10, 2)} 倍` : ""}
+              {f.avg5 != null || f.avg10 != null ? "（FactSet 当期口径） · " : ""}
+              {f.percentile != null
+                ? `相对自身历史百分位 ${pctile(f.percentile)}（样本 ${f.n} 笔）`
+                : `相对自身历史百分位样本积累中（已存 ${f.n} 笔，满 8 笔后显示）`}
+            </p>
+          ) : null}
+          <div className="mt-2.5 border-t border-[var(--border)] pt-2.5">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-[var(--text)]">
+              <span>
+                盈利增速 1 年 <span className="font-semibold">{svPct(m.growth1y)}</span>
+              </span>
+              <span>
+                3 年年化 <span className="font-semibold">{svPct(m.growth3y)}</span>
+              </span>
+              <span>
+                5 年年化 <span className="font-semibold">{svPct(m.growth5y)}</span>
+              </span>
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+              隐含增速 {svPct(m.impliedGrowth)}（TTM PE ÷ 前瞻 PE − 1，按 Siblis 前瞻{" "}
+              {m.forwardPeSiblis != null ? `${fmt(m.forwardPeSiblis, 2)} 倍` : "—"} 算，与上方 FactSet 口径不同、不混用）
+            </p>
+          </div>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+            10 年均值（TTM PE 年终值平均，n={sector.mean10yN}）：{sector.mean10y != null ? `${fmt(sector.mean10y, 2)} 倍` : "—"}
+          </p>
+          <SvMiniLine sector={sector} />
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+            来源：{m.source}
+            {f ? `；前瞻 PE：${f.source}` : ""}
+          </p>
+        </>
+      ) : (
+        <p className="mt-3 text-sm text-[var(--dim)]">月末快照尚未入库。</p>
+      )}
+    </article>
+  );
+}
+
+function SvScatter({ sectors }: { sectors: SvSector[] }) {
+  const { ref, w } = useElementWidth<HTMLDivElement>();
+  const pts = sectors
+    .filter((s) => s.monthly && s.monthly.trailingPe != null && s.monthly.growth3y != null)
+    .map((s) => ({
+      key: s.key,
+      short: s.short,
+      x: s.monthly!.trailingPe!,
+      y: s.monthly!.growth3y!,
+      reit: s.key === "xlre",
+    }));
+  if (pts.length < 2) return null;
+  const H = 300;
+  const L = 46;
+  const R = 16;
+  const T = 12;
+  const B = 30;
+  const xs = pts.map((p) => p.x);
+  const ys = pts.map((p) => p.y);
+  // v2.8 outlier guard: cap axis at 1.6x the interquartile span so one
+  // extreme sector cannot compress the rest; clamped points get a ring.
+  const q = (a: number[], f: number) => { const t = [...a].sort((x, y) => x - y); return t[Math.min(t.length - 1, Math.max(0, Math.floor(f * t.length)))] ?? 0; };
+  const xCap = q(xs, 0.75) + 1.6 * Math.max(1, q(xs, 0.75) - q(xs, 0.25));
+  const yCap = q(ys, 0.75) + 1.6 * Math.max(1, q(ys, 0.75) - q(ys, 0.25));
+  const xLo = Math.floor(Math.min(...xs) - 2);
+  const xHi = Math.ceil(Math.min(Math.max(...xs), xCap) + 2);
+  const yLo = Math.floor(Math.min(...ys, 0) - 4);
+  const yHi = Math.ceil(Math.min(Math.max(...ys), yCap) + 4);
+  const plotW = Math.max(10, w - L - R);
+  const plotH = H - T - B;
+  const xAt = (v: number) => L + ((v - xLo) / (xHi - xLo)) * plotW;
+  const yAt = (v: number) => T + plotH * (1 - (v - yLo) / (yHi - yLo));
+  const xTicks = niceTicks(xLo, xHi, 5);
+  const yTicks = niceTicks(yLo, yHi, 5);
+  const median = (a: number[]) => { const t = [...a].sort((x, y) => x - y); return t[Math.floor(t.length / 2)] ?? 0; };
+  const xMed = median(xs.filter((_, i) => !pts[i]?.reit));
+  const yMed = median(ys.filter((_, i) => !pts[i]?.reit));
+  return (
+    <div>
+      <div ref={ref} className="relative w-full" style={{ height: H }}>
+        {w > 0 ? (
+          <svg width={w} height={H} className="block" role="img" aria-label="TTM PE 与 3 年盈利增速散点图">
+            {yTicks.map((tv) => (
+              <g key={`y${tv}`}>
+                <line x1={L} x2={L + plotW} y1={yAt(tv)} y2={yAt(tv)} stroke="var(--border)" strokeDasharray="3 3" strokeWidth={1} />
+                <text x={L - 6} y={yAt(tv) + 3} textAnchor="end" fontSize={12} fill="var(--dim)">
+                  {tv}%
+                </text>
+              </g>
+            ))}
+            {xTicks.map((tv) => (
+              <text key={`x${tv}`} x={xAt(tv)} y={H - 8} textAnchor="middle" fontSize={12} fill="var(--dim)">
+                {tv}
+              </text>
+            ))}
+            <line x1={xAt(xMed)} x2={xAt(xMed)} y1={T} y2={T + plotH} stroke="var(--gold)" strokeDasharray="5 4" strokeWidth={1} strokeOpacity={0.7} />
+            <line x1={L} x2={L + plotW} y1={yAt(yMed)} y2={yAt(yMed)} stroke="var(--gold)" strokeDasharray="5 4" strokeWidth={1} strokeOpacity={0.7} />
+            <text x={xAt(xMed) + 4} y={T + 12} fontSize={12} fill="var(--gold)">PE 中位 {fmt(xMed, 1)}</text>
+            <text x={L + plotW - 4} y={yAt(yMed) - 5} textAnchor="end" fontSize={12} fill="var(--gold)">增速中位 {fmt(yMed, 1)}%</text>
+            {yLo < 0 && yHi > 0 ? (
+              <line x1={L} x2={L + plotW} y1={yAt(0)} y2={yAt(0)} stroke="var(--dim)" strokeWidth={1} strokeOpacity={0.6} />
+            ) : null}
+            {pts.map((p) => (
+              <g key={p.key}>
+                <circle cx={xAt(Math.min(p.x, xHi - 1))} cy={yAt(Math.min(p.y, yHi - 1))} r={5} stroke={p.x > xHi - 1 || p.y > yHi - 1 ? "var(--gold)" : "none"} strokeWidth={2} fill={p.reit ? "var(--dim)" : "var(--accent)"} fillOpacity={p.reit ? 0.55 : 0.85} />
+                <text x={Math.min(xAt(p.x) + 8, L + plotW - 44)} y={Math.max(T + 12, Math.min(yAt(p.y) + 3.5, T + plotH - 4))} fontSize={12} fill={p.reit ? "var(--dim)" : "var(--text)"}>
+                  {p.short}
+                </text>
+              </g>
+            ))}
+          </svg>
+        ) : null}
+      </div>
+      <div className="mt-0.5 flex items-center justify-between text-xs text-[var(--dim)]">
+        <span>↑ 纵轴：3 年盈利增速（年化 %）</span>
+        <span>横轴：TTM PE（倍）→</span>
+      </div>
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        同一时点（Siblis 最新月末）横看：PE 高不等于贵、PE 低不等于便宜，要配着盈利增速看。房地产为灰点——PE 对 REITs 没意义，排除在解读外。
+      </p>
+    </div>
+  );
+}
+
+function SvSpxRow({ spx }: { spx: SectorValuation["spx"] }) {
+  const t = spx?.ttmPe ?? null;
+  const f = spx?.fwdPe ?? null;
+  if (!t && !f) return null;
+  return (
+    <article className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[var(--shadow-card)]">
+      <h3 className="font-serif-sc text-base font-bold text-[var(--text)]">标普 500 · 对照</h3>
+      <div className="mt-2 flex flex-wrap gap-x-8 gap-y-2 text-sm leading-relaxed text-[var(--text)]">
+        {t ? (
+          <span>
+            TTM PE <span className="font-semibold">{fmt(t.value, 2)} 倍</span>
+            <span className="text-[var(--dim)]">
+              （{t.date}）· 近 5 年历史百分位 {pctile(t.percentile)} · 中位数 {fmt(t.median, 2)} 倍 · 样本 {t.n}
+            </span>
+          </span>
+        ) : null}
+        {f ? (
+          <span>
+            前瞻 PE <span className="font-semibold">{fmt(f.value, 2)} 倍</span>
+            <span className="text-[var(--dim)]">
+              （{f.date}）
+              {f.avg5 != null ? ` · 5 年均值 ${fmt(f.avg5, 2)} 倍` : ""}
+              {f.avg10 != null ? ` · 10 年均值 ${fmt(f.avg10, 2)} 倍` : ""}
+              {f.percentile != null ? ` · 百分位 ${pctile(f.percentile)}（样本 ${f.n} 笔）` : ` · 百分位样本积累中 ${f.n}/8`}
+            </span>
+          </span>
+        ) : null}
+      </div>
+      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+        来源：TTM PE {t ? t.source : "—"}
+        {f ? `；前瞻 PE ${f.source}` : ""}
+      </p>
+    </article>
+  );
+}
+
+function SectorValuationView({ data }: { data: Dashboard }) {
+  const sv = data.sectorValuation;
+  // A dashboard payload without the sectorValuation block (e.g. a
+  // stale local seed) must degrade to an empty state, never crash.
+  if (!sv || !Array.isArray(sv.sectors)) {
+    return (
+      <section>
+        <SectionHead title="板块估值" />
+        <p className="mt-3 text-sm text-[var(--dim)]">暂无数据</p>
+      </section>
+    );
+  }
+  const hasMonthly = sv.sectors.some((s) => s.monthly);
+  return (
+    <section>
+      <SectionHead title="板块估值" desc="口径：前瞻 PE 历史百分位表便宜/贵；房地产（REITs）PE 无意义、不参与排名与信号，看 FFO / 股息率" />
+      <SvSpxRow spx={sv.spx} />
+      {!hasMonthly ? (
+        <p className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-sm leading-relaxed text-[var(--dim)] shadow-[var(--shadow-card)]">
+          暂无数据
+        </p>
+      ) : (
+        <>
+          <h3 className="mt-4 text-base font-bold text-[var(--text)]">TTM PE × 3 年盈利增速</h3>
+          <div className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 shadow-[var(--shadow-card)]">
+            <SvScatter sectors={sv.sectors} />
+          </div>
+          <div className="mt-5 card-grid cg23">
+            {[...sv.sectors].sort((a, b) => (a.fwdPe?.percentile ?? 999) - (b.fwdPe?.percentile ?? 999)).map((s) => (
+              <SvSectorCard key={s.key} sector={s} />
+              ))}
+              {(() => {
+                const dys = data.sectorDivYield.filter((d) => d.divYieldPct != null);
+                const sorted = [...dys].sort((a, b) => (b.divYieldPct ?? 0) - (a.divYieldPct ?? 0));
+                const med = sorted.length ? sorted[Math.floor(sorted.length / 2)]?.divYieldPct ?? null : null;
+                return (
+                  <article className="flex min-w-0 flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3.5">
+                    <h4 className="text-sm font-bold text-[var(--text)]">股息率汇总（11 板块）</h4>
+                    {dys.length > 0 ? (
+                      <>
+                        <div className="mt-1 font-serif-sc text-2xl font-bold text-[var(--text)]">
+                          中位 {med != null ? `${med.toFixed(2)}%` : "—"}
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                          最高 {sorted[0]?.name} {sorted[0]?.divYieldPct?.toFixed(2)}% · 最低 {sorted[sorted.length - 1]?.name} {sorted[sorted.length - 1]?.divYieldPct?.toFixed(2)}%。
+                          股息率是估值的另一面：PE 贵但股息率不低的板块，现金回报在托底；两者都贵的板块最脆弱。明细见下方股息率表。
+                        </p>
+                        <p className="mt-auto pt-2 text-xs text-[var(--dim)]">
+                          来源：Yahoo 股息率周度积累 · 已有 {dys.length}/11 个板块 · 最新 {dys.map((d) => d.date).filter(Boolean).sort().slice(-1)[0] ?? "—"}
+                        </p>
+                      </>
+                    ) : (
+                      <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                        板块股息率（Yahoo 周度积累）尚未入库，缺位不估算；下一次定时刷新后自动补上，明细表同步出现。
+                      </p>
+                    )}
+                  </article>
+                );
+              })()}
+            </div>
+            {data.sectorDivYield.some((d) => d.divYieldPct != null) ? (
+              <div className="mt-3 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+                <div className="mb-2 text-sm font-medium text-[var(--text)]">11 板块股息率（Yahoo 周度积累，最新一期）</div>
+                <table className="w-full min-w-[480px] text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
+                      <th className="py-1 pr-2 font-normal">板块</th>
+                      <th className="py-1 pr-2 text-right font-normal">股息率</th>
+                      <th className="py-1 pr-2 text-right font-normal">数据日期</th>
+                      <th className="py-1 text-right font-normal">已积累期数</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...data.sectorDivYield].sort((a, b) => (b.divYieldPct ?? -1) - (a.divYieldPct ?? -1)).map((d) => (
+                      <tr key={d.key} className="border-b border-[var(--border)] last:border-0">
+                        <td className="py-1.5 pr-2 font-medium text-[var(--text)]">{d.name}</td>
+                        <td className="py-1.5 pr-2 text-right tabular-nums text-[var(--text)]">{d.divYieldPct != null ? `${d.divYieldPct.toFixed(2)}%` : "暂未取得"}</td>
+                        <td className="py-1.5 pr-2 text-right text-[var(--dim)]">{d.date ?? "—"}</td>
+                        <td className="py-1.5 text-right text-[var(--dim)]">{d.points} 期</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+        </>
+      )}
+      <details className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+        <summary className="text-xs font-medium text-[var(--dim)]">口径与说明 ▸</summary>
+        <ul className="mt-2 list-disc space-y-1.5 pl-5 text-xs leading-relaxed text-[var(--dim)]">
+          <li>
+            前瞻 PE 取 FactSet Earnings Insight 板块表，每周五手工抄录入库（下一期 2026-12-04；2026-11-27 感恩节当周无刊）。TTM PE 与盈利增速取 Siblis
+            Research，每月月末自动拉取。
+          </li>
+          <li>
+            便宜/贵信号只看各板块自身前瞻 PE 在其历史中的百分位（≤20 处历史低位、≥80 处历史高位、其余居中），样本未满 8 笔只显示「样本积累中
+            n/8」；看的是估值百分位，不是价格百分位。板块之间不比 PE 大小排名，只看各自相对自身历史的位置。
+          </li>
+          <li>前瞻 PE 用分析师预期盈利，存在系统性乐观偏差，与 TTM 口径不同，不直接对比；隐含增速按 Siblis 自家 TTM 与前瞻 PE 计算，与 FactSet 前瞻值分开标注。</li>
+          <li>
+            卡上的「10 年均值」暂用 Siblis 年终 TTM PE（2016–2025 年共 10 个年终值）平均，年终值为负的年份已剔除并在样本数 n
+            里如实反映（能源 n=8）：FactSet 前瞻序列尚短（最新 3 期），其 5 年/10 年均值与百分位等序列攒够后再补。
+          </li>
+          <li>
+            一个序列只用一个源，不混其他来源的板块 PE 数：Duality Research 没有公开数据接口（底层是 Bloomberg
+            付费数据，只有图没有数，其图上的科技 14.9x、必需消费 23.7x 只能当方向参考，绝不入库）；vcpscanner / algodip / Yahoo 的板块 PE 数同样不入库、不混画。
+          </li>
+          <li>房地产（REITs)：折旧是非现金支出，PE 对 REITs 没意义，看 FFO / 股息率；该卡不参与排名、不显示便宜/贵信号，散点图中以灰点标示、排除在解读外。</li>
+          <li>信号与百分位仅供参考，不构成投资建议。</li>
+        </ul>
+      </details>
+    </section>
   );
 }
 
@@ -3237,7 +3938,7 @@ function AiHardwareView({ data }: { data: Dashboard }) {
     return (
       <section>
         <SectionHead title="AI 硬件现货价格" />
-        <p className="mt-3 text-sm text-[var(--dim)]">暂无数据，点右上角「刷新数据」后即可查看。</p>
+        <p className="mt-3 text-sm text-[var(--dim)]">暂无数据</p>
       </section>
     );
   }
@@ -3245,13 +3946,13 @@ function AiHardwareView({ data }: { data: Dashboard }) {
     <section>
       <SectionHead title="AI 硬件现货价格" />
       <h3 className="mt-5 text-base font-bold text-[var(--text)]">存储现货 · 每日快照</h3>
-      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+      <div className="mt-3 card-grid cg2">
         {ai.spots.map((s) => (
           <AiSpotCard key={s.key} spot={s} />
         ))}
       </div>
       <h3 className="mt-7 text-base font-bold text-[var(--text)]">显卡街价 · RTX 50 系</h3>
-      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+      <div className="mt-3 card-grid cg2">
         {ai.gpus.map((g) => (
           <AiGpuCard key={g.key} gpu={g} />
         ))}
@@ -3260,7 +3961,7 @@ function AiHardwareView({ data }: { data: Dashboard }) {
       <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
         HBM 无公开现货市场，按跨季度配额合约成交；以下为公开报道的参考价位，口径各不相同，不连成一条线。
       </p>
-      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+      <div className="mt-3 card-grid cg2">
         {ai.hbm.map((h, i) => (
           <AiHbmCard key={`${h.name}-${h.kind}-${i}`} h={h} />
         ))}
@@ -3278,31 +3979,39 @@ function AiHardwareView({ data }: { data: Dashboard }) {
               >
                 {n.title}
               </a>
-              <div className="mt-0.5 text-[11px] text-[var(--dim)]">
+              <div className="mt-0.5 text-xs text-[var(--dim)]">
                 {n.source} · {n.date}
               </div>
             </li>
           ))}
         </ul>
       ) : (
-        <p className="mt-3 text-sm text-[var(--dim)]">暂无新闻，刷新后从 TrendForce 官方新闻列表收集存储 / 现货相关条目。</p>
+        <p className="mt-3 text-sm text-[var(--dim)]">暂无新闻</p>
       )}
     </section>
   );
 }
 
 function HistoryView({ data, goMethod }: { data: Dashboard; goMethod: (id: string) => void }) {
-  const rows = [...data.drawdowns].sort((a, b) => a.currentDd - b.currentDd);
+  const [q, setQ] = useState("");
+  const [onlyDeep, setOnlyDeep] = useState(false);
+  const rows = [...data.drawdowns].sort((a, b) => a.currentDd - b.currentDd)
+    .filter((d) => (!q.trim() || d.name.includes(q.trim())) && (!onlyDeep || d.currentDd <= -10));
   return (
     <section>
       <SectionHead
-        title="历史回撤 · 以史为镜"
-
+        title="历史回撤"
+        desc="当前回撤 = 距历史高点的跌幅（当下状态）；历史事件 = 已结束的跌超门槛段落（过去样本），两者口径不同、不可直接相加。"
       />
-      <ScrollHint className="mt-3 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="筛选标的" aria-label="筛选回撤标的" className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--text)] placeholder:text-[var(--dim)]" />
+        <button type="button" aria-pressed={onlyDeep} onClick={() => setOnlyDeep((v) => !v)} className={`rounded-full px-3 py-1.5 text-xs font-medium ${onlyDeep ? "bg-[var(--accent)] text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}>只看当前跌超 10%</button>
+        <span className="text-xs text-[var(--dim)]">{rows.length} 个标的</span>
+      </div>
+      <ScrollHint className="mt-3 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
         <div className="mb-2 flex items-baseline justify-between gap-2">
           <span className="text-sm font-medium text-[var(--text)]">回撤总表 · 按当前回撤深度排序</span>
-          <button type="button" onClick={() => goMethod("drawdownepisode")} className="shrink-0 py-1 text-xs text-[var(--accent)]">
+          <button type="button" onClick={() => goMethod("drawdownepisode")} className="shrink-0 py-1 text-xs text-[var(--accent-text)]">
             回撤是怎么切分的 →
           </button>
         </div>
@@ -3344,9 +4053,9 @@ function HistoryView({ data, goMethod }: { data: Dashboard; goMethod: (id: strin
         </table>
       </ScrollHint>
 
-      <div className="mt-4 grid gap-3">
+      <div className="mt-4 grid gap-2">
         {rows.map((d) => (
-          <article key={d.key} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+          <article key={d.key} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="font-serif-sc text-base font-bold text-[var(--text)]">{d.name}</h3>
               <span className="text-xs text-[var(--dim)]">
@@ -3391,7 +4100,7 @@ function HistoryView({ data, goMethod }: { data: Dashboard; goMethod: (id: strin
         ))}
       </div>
       {data.drawdowns.length === 0 ? (
-        <p className="py-10 text-center text-sm text-[var(--dim)]">回撤数据尚未生成，请点右上角刷新（新版需要拉取更长历史，第一次会稍久）。</p>
+        <div className="mt-3"><EmptyState reason="该模块暂无数据" eta="下次定时刷新后" /></div>
       ) : null}
     </section>
   );
@@ -3402,7 +4111,7 @@ function HistoryView({ data, goMethod }: { data: Dashboard; goMethod: (id: strin
 // ---------------------------------------------------------------------------
 
 function WallStView({ data, goMethod }: { data: Dashboard; goMethod: (id: string) => void }) {
-  const vixTerm = data.derived.find((d) => d.key === "vixTerm");
+  const wallstDerived = data.derived.filter((d) => ["vixTerm", "vix9dTerm", "effr2ySpread"].includes(d.key));
   const hasFred = (key: string) => data.fred.some((f) => f.key === key);
   // Freshness honesty for the 更新于 line: the wallst stage's finishedAt
   // is only the last ATTEMPT time. When that attempt did not fully land
@@ -3428,59 +4137,68 @@ function WallStView({ data, goMethod }: { data: Dashboard; goMethod: (id: string
   return (
     <section>
       <SectionHead
-        title="华尔街深钻 · 利率、信用与情绪"
+        title="华尔街"
 
       />
       {wallstAttemptFailed ? (
-        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
-          本模块上次刷新尝试于 {stageTimeText(data.stages, "wallst")}（{wallstStage?.status === "error" ? "失败" : "部分失败"}）——这是最后一次尝试的时间，不是数据日期：
+        <p className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+          数据更新于 {stageTimeText(data.stages, "wallst")}（{wallstStage?.status === "error" ? "失败" : "部分失败"}）（
           {fredMissed
-            ? "FRED 序列本次未拉到（失败明细见总览顶部刷新状态，本页下方另有缺位说明）；"
-            : "部分序列本次未拉到（失败明细见总览顶部刷新状态）；"}
+            ? "部分序列未更新；"
+            : "部分序列未更新；"}
           {data.fred.length > 0
-            ? `下方卡片是上次成功落库的数据，各卡的实际数据日期见卡片本身${newestCardDate ? `（本页卡片数据日期最新 ${newestCardDate}${oldestCardDate && oldestCardDate !== newestCardDate ? `、最旧 ${oldestCardDate}` : ""}）` : ""}。`
-            : "本页暂无成功落库的数据可显示。"}
+            ? `下方卡片是上次成功更新的数据，各卡的实际数据日期见卡片本身${newestCardDate ? `（本页卡片数据日期最新 ${newestCardDate}${oldestCardDate && oldestCardDate !== newestCardDate ? `、最旧 ${oldestCardDate}` : ""}）` : ""}。`
+            : "本页暂无成功更新的数据可显示。"}
         </p>
       ) : (
-        <p className="mt-1.5 text-[11px] text-[var(--dim)]">本模块数据更新于 {stageTimeText(data.stages, "wallst")}</p>
+        <p className="mt-1.5 text-xs text-[var(--dim)]">数据更新于 {stageTimeText(data.stages, "wallst")}</p>
       )}
       {data.fred.length > 0 ? (
         <>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <div className="mt-3 card-grid cg2">
             {data.fred.map((f) => (
               <IndicatorCard key={f.key} ind={f} goMethod={goMethod} />
             ))}
-            {vixTerm ? <IndicatorCard ind={vixTerm} goMethod={goMethod} /> : null}
+            {wallstDerived.map((d) => (
+              <IndicatorCard key={d.key} ind={d} goMethod={goMethod} />
+            ))}
           </div>
+          {data.wallstStatus.filter((x) => x.status !== "ok").length > 0 ? (
+            <ul className="mt-3 space-y-1 rounded-[var(--radius)] border border-[var(--gold)]/50 bg-[var(--gold)]/10 p-3 text-xs leading-relaxed text-[var(--text)]">
+              {data.wallstStatus.filter((x) => x.status !== "ok").map((x) => (
+                <li key={x.key}>{x.name}：{x.note || (x.status === "missing" ? "尚未取得" : x.status === "stale" ? "数据已滞后" : "数据不完整")}{x.date ? `（最新 ${x.date}）` : ""}</li>
+              ))}
+            </ul>
+          ) : null}
           {missing.length > 0 ? (
             <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">仍缺位：{missing.join("、")}。</p>
           ) : null}
         </>
       ) : (
-        <p className="py-10 text-center text-sm leading-relaxed text-[var(--dim)]">本页数据本次未拉到，失败原因见总览顶部刷新状态。</p>
+        <div className="mt-3"><EmptyState reason="该模块暂无数据" eta="下次定时刷新后" /></div>
       )}
 
       {data.seasonality.length > 0 ? (
         <>
-          <h3 className="mt-6 text-base font-bold text-[var(--text)]">季节性 · 每个月历史上的平均表现</h3>
+          <h3 className="mt-4 text-base font-bold text-[var(--text)]">季节性</h3>
           <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
             
-            <button type="button" onClick={() => goMethod("seasonality")} className="ml-1 py-1 text-xs text-[var(--accent)]">怎么用季节性 →</button>
+            <button type="button" onClick={() => goMethod("seasonality")} className="ml-1 py-1 text-xs text-[var(--accent-text)]">怎么用季节性 →</button>
           </p>
-          <div className="mt-2 grid gap-3 lg:grid-cols-3">
+          <div className="mt-2 card-grid cg-lg2">
             {data.seasonality.map((s) => (
-              <div key={s.key} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+              <div key={s.key} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
                 <div className="mb-2 text-sm font-medium text-[var(--text)]">{s.name}</div>
                 <div className="grid grid-cols-6 gap-1 text-center">
                   {s.months.map((mo) => (
                     <div key={mo.m} className={`rounded-md px-0.5 py-1.5 ${mo.avg > 0.3 ? "bg-[var(--up)]/10" : mo.avg < -0.3 ? "bg-[var(--down)]/10" : ""}`}>
-                      <div className="text-[11px] text-[var(--dim)]">{mo.m}月</div>
+                      <div className="text-xs text-[var(--dim)]">{mo.m}月</div>
                       <div className={`text-xs font-semibold ${moveColor(mo.avg)}`}>{signed(mo.avg, 1)}%</div>
-                      <div className="text-[10px] text-[var(--dim)]">胜率 {mo.winRate}%</div>
+                      <div className="text-xs text-[var(--dim)]">胜率 {mo.winRate}%</div>
                     </div>
                   ))}
                 </div>
-                <div className="mt-1.5 text-[11px] text-[var(--dim)]">每格样本约 {s.months[0]?.n ?? 0} 年</div>
+                <div className="mt-1.5 text-xs text-[var(--dim)]">每格样本约 {s.months[0]?.n ?? 0} 年</div>
               </div>
             ))}
           </div>
@@ -3501,13 +4219,13 @@ function PortfolioView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
   return (
     <section>
       <SectionHead
-        title="组合视角 · 相关性、宽度与模拟配置"
+        title="组合"
 
       />
       {data.breadth.length > 0 ? (
-        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="mt-3 card-grid cg24">
           {data.breadth.map((b) => (
-            <div key={b.label} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+            <div key={b.label} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
               <div className="text-sm font-medium text-[var(--text)]">市场宽度 · {b.label}</div>
               <div className="mt-2 flex items-baseline gap-2">
                 <span className="font-serif-sc text-3xl font-bold text-[var(--text)]">{b.aboveMaPct}%</span>
@@ -3523,13 +4241,15 @@ function PortfolioView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
               {b.fullMarket ? (
                 <>
                   <p className="mt-2 text-sm leading-relaxed text-[var(--text)]">
-                    今日涨跌家数（1 日）：<span style={{ color: "var(--up)" }}>↑ 涨 {b.up ?? "—"}</span>
+                    最新交易日涨跌家数（1 日）：<span style={{ color: "var(--up)" }}>↑ 涨 {b.up ?? "—"}</span>
                     {" · "}<span className="text-[var(--dim)]">→ 平 {b.flat ?? "—"}</span>
                     {" · "}<span style={{ color: "var(--down)" }}>↓ 跌 {b.down ?? "—"}</span>
                     
                   </p>
                   <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
-                    站上 50 日线 {b.aboveMa50Pct ?? "—"}% · 站上 200 日线 {b.aboveMa200Pct ?? "—"}%。处在 52 周高点附近（距高点 ≤3%）：{b.atHigh} 只；距高点超 30%：{b.farFromHigh ?? "—"} 只。（口径：沪深 300 全部成分股，云图快照，行情截至 {b.asOf || "—"}）
+                    站上 50 日线 {b.aboveMa50Pct ?? "—"}% · 站上 200 日线 {b.aboveMa200Pct ?? "—"}%。处在 52 周高点附近（距高点 ≤3%）：{b.atHigh} 只；距高点超 30%：{b.farFromHigh ?? "—"} 只。
+                    {b.top10WeightPct != null ? <>前 10 大成分股权重合计 <span className="font-medium text-[var(--text)]">{b.top10WeightPct.toFixed(1)}%</span>（集中度：越高，指数越被少数大票绑架）。</> : null}
+                    （口径：全部成分股，云图快照，行情截至 {b.asOf || "—"}）
                   </p>
                 </>
               ) : (
@@ -3543,10 +4263,10 @@ function PortfolioView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
       ) : null}
 
       {p.corrAssets.length > 0 ? (
-        <ScrollHint className="mt-4 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+        <ScrollHint className="mt-4 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
           <div className="mb-2 flex items-baseline justify-between gap-2">
-            <span className="text-sm font-medium text-[var(--text)]">相关性矩阵 · 近 1 年日收益</span>
-            <button type="button" onClick={() => goMethod("portfoliomix")} className="shrink-0 py-1 text-xs text-[var(--accent)]">怎么读相关性 →</button>
+            <span className="text-sm font-medium text-[var(--text)]">相关性矩阵 · 近 1 年日收益<span className="ml-2 text-xs font-normal text-[var(--dim)]">红=同涨同跌 · 绿=反向 · 色越深相关越强</span></span>
+            <button type="button" onClick={() => goMethod("portfoliomix")} className="shrink-0 py-1 text-xs text-[var(--accent-text)]">怎么读相关性 →</button>
           </div>
           <table className="w-full min-w-[560px] text-center text-sm">
             <thead>
@@ -3568,7 +4288,8 @@ function PortfolioView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
                         key={rb.key}
                         className="py-1.5"
                         style={{
-                          color: v == null ? "var(--dim)" : v >= 0.5 ? "var(--up)" : v <= -0.2 ? "var(--down)" : "var(--text)",
+                          background: v == null ? "transparent" : v >= 0 ? `rgba(246,70,93,${(Math.abs(v) * 0.45).toFixed(2)})` : `rgba(8,153,129,${(Math.abs(v) * 0.45).toFixed(2)})`,
+                          color: "var(--text)",
                           fontWeight: v != null && Math.abs(v) >= 0.5 ? 600 : 400,
                         }}
                       >
@@ -3585,21 +4306,21 @@ function PortfolioView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
 
       {p.sims.length > 0 ? (
         <>
-          <h3 className="mt-6 text-base font-bold text-[var(--text)]">模拟组合 · 固定配比、每月再平衡的历史回测</h3>
-          <div className="mt-2 grid gap-3 lg:grid-cols-3">
+          <h3 className="mt-4 text-base font-bold text-[var(--text)]">模拟组合 · 固定配比、每月再平衡的历史回测</h3>
+          <div className="mt-2 card-grid cg-lg3">
             {p.sims.map((s) => (
-              <article key={s.name} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+              <article key={s.name} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
                 <div className="font-serif-sc text-base font-bold text-[var(--text)]">{s.name}</div>
                 <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">{s.desc}</p>
                 <div className="mt-2">
                   <MiniChart data={s.curve} color="var(--accent)" />
-                  <div className="text-[11px] text-[var(--dim)]">净值曲线（起点 100，月频，近 {s.years} 年）</div>
+                  <div className="text-xs text-[var(--dim)]">净值曲线（起点 100，月频，近 {s.years} 年）</div>
                 </div>
                 <div className="mt-2 grid grid-cols-2 gap-2 text-sm">
-                  <div><div className="text-[11px] text-[var(--dim)]">年化收益</div><div className="font-medium text-[var(--text)]">{signed(s.cagr, 2)}%</div></div>
-                  <div><div className="text-[11px] text-[var(--dim)]">年化波动</div><div className="font-medium text-[var(--text)]">{fmt(s.vol, 1)}%</div></div>
-                  <div><div className="text-[11px] text-[var(--dim)]">最大回撤</div><div className="font-medium text-[var(--up)]">{fmt(s.maxDd, 1)}%</div></div>
-                  <div><div className="text-[11px] text-[var(--dim)]">当前回撤</div><div className="font-medium text-[var(--text)]">{fmt(s.currentDd, 1)}%</div></div>
+                  <div><div className="text-xs text-[var(--dim)]">年化收益</div><div className="font-medium text-[var(--text)]">{signed(s.cagr, 2)}%</div></div>
+                  <div><div className="text-xs text-[var(--dim)]">年化波动</div><div className="font-medium text-[var(--text)]">{fmt(s.vol, 1)}%</div></div>
+                  <div><div className="text-xs text-[var(--dim)]">最大回撤</div><div className="font-medium text-[var(--up)]">{fmt(s.maxDd, 1)}%</div></div>
+                  <div><div className="text-xs text-[var(--dim)]">当前回撤</div><div className="font-medium text-[var(--text)]">{fmt(s.currentDd, 1)}%</div></div>
                 </div>
               </article>
             ))}
@@ -3609,8 +4330,8 @@ function PortfolioView({ data, goMethod }: { data: Dashboard; goMethod: (id: str
 
       {data.style.length > 0 ? (
         <>
-          <h3 className="mt-6 text-base font-bold text-[var(--text)]">风格因子 · 钱的口味在往哪边偏</h3>
-          <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <h3 className="mt-4 text-base font-bold text-[var(--text)]">风格因子 · 钱的口味在往哪边偏</h3>
+          <div className="mt-2 card-grid cg23">
             {data.style.map((s) => (
               <IndicatorCard key={s.key} ind={s} goMethod={goMethod} />
             ))}
@@ -3663,11 +4384,12 @@ function CalendarView({ data, goMethod }: { data: Dashboard; goMethod: (id: stri
   const fomcPriced = (e: (typeof evs)[number]) =>
     nextFomcDecision !== undefined && e === nextFomcDecision && e.date <= "2026-12-10";
   const card = (e: (typeof evs)[number], dim = false) => (
-    <article key={`${e.date}-${e.title}`} className={`min-w-0 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3.5 ${dim ? "opacity-60" : ""}`}>
+    <article key={`${e.date}-${e.title}`} className={`min-w-0 rounded-[var(--radius)] border bg-[var(--surface)] shadow-[var(--shadow-card)] p-3.5 ${e.date === todayBj && !dim ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/40" : "border-[var(--border)]"} ${dim ? "opacity-60" : ""}`}>
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-xs font-medium text-[var(--accent)]">{e.category}</span>
+        <span className="rounded-full bg-[var(--accent)]/10 px-2 py-0.5 text-xs font-medium text-[var(--accent-text)]">{e.category}</span>
         {e.impact === "High" ? <span className="rounded-full bg-[var(--up)]/15 px-2 py-0.5 text-xs font-medium text-[var(--up)]">高影响</span> : null}
         {e.estimated ? <span className="rounded-full bg-[#c9a227]/15 px-2 py-0.5 text-xs text-[#8a6d1c] dark:text-[#d3a94e]">日期为推算</span> : null}
+        {e.date === todayBj && !isReleased(e) ? <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-xs font-bold text-white">今天</span> : null}
         {isReleased(e) ? <span className="rounded-full bg-[var(--border)]/70 px-2 py-0.5 text-xs font-medium text-[var(--dim)]">已发布</span> : null}
         <span className="ml-auto text-xs text-[var(--dim)]">{e.timeText}</span>
       </div>
@@ -3685,25 +4407,28 @@ function CalendarView({ data, goMethod }: { data: Dashboard; goMethod: (id: stri
           <p className="mt-1">
             市场定价：联邦基金期货（CME FedWatch 方法）显示，本次会议<span className="font-medium">加息 25 个基点至 4.00%–4.25% 的概率约 90%</span>，加息 50 个基点约 10%，维持不变与降息均接近 0%——决议本身几乎已被完全定价，真正的“惊奇”更可能来自点阵图与声明措辞。
           </p>
-          <div className="mt-1 text-[11px] text-[var(--dim)]">定价来源：联邦基金期货定价（Frenzy Capital Fed Watch 聚合页，CME FedWatch 方法），2026-11-19 构建时核实；定价随数据发布实时变化，决议前以实时值为准。</div>
+          <div className="mt-1 text-xs text-[var(--dim)]">定价来源：联邦基金期货定价（Frenzy Capital Fed Watch 聚合页，CME FedWatch 方法），2026-11-19 构建时核实；定价随数据发布实时变化，决议前以实时值为准。</div>
         </div>
       ) : null}
+      {!e.forecast && !e.previous && !dim ? <div className="mt-1 text-xs text-[var(--dim)]">预期值：日历源未提供</div> : null}
       {(e.forecast || e.previous) && (
-        <div className="mt-1 flex flex-wrap gap-3 text-xs text-[var(--dim)]">
+        <div className="mt-1 flex flex-wrap gap-2 text-xs text-[var(--dim)]">
           {e.forecast ? <span>预期：<span className="font-medium text-[var(--text)]">{e.forecast}</span></span> : null}
           {e.previous ? <span>前值：<span className="font-medium text-[var(--text)]">{e.previous}</span></span> : null}
         </div>
       )}
-      <div className="mt-1.5 text-[11px] text-[var(--dim)]">来源：{e.source}</div>
+      {e.explain ? <p className="mt-1.5 text-sm leading-relaxed text-[var(--text)]">{e.explain}</p> : null}
+      {e.watch ? <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]"><span className="font-medium text-[var(--text)]">看什么：</span>{e.watch}</p> : null}
+      <div className="mt-1.5 text-xs text-[var(--dim)]">来源：{e.source}</div>
     </article>
   );
   return (
     <section>
       <SectionHead
-        title="大事日历 · 未来 1–3 个月"
+        title="大事日历"
 
       />
-      <p className="mt-1.5 text-[11px] text-[var(--dim)]">日历数据更新于 {stageTimeText(data.stages, "calendar")}</p>
+      <p className="mt-1.5 text-xs text-[var(--dim)]">日历数据更新于 {stageTimeText(data.stages, "calendar")}</p>
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
         {cats.map((c) => (
           <button
@@ -3711,17 +4436,17 @@ function CalendarView({ data, goMethod }: { data: Dashboard; goMethod: (id: stri
             type="button"
             onClick={() => setCat(c)}
             aria-pressed={cat === c}
-            className={`rounded-full px-3 py-1.5 text-xs font-medium ${cat === c ? "bg-[var(--accent)] text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium ${cat === c ? "bg-[var(--accent)] text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}
           >
             {c}
             <span className="ml-1 opacity-70">{c === "全部" ? all.filter((e) => !e.past && !isReleased(e)).length : all.filter((e) => e.category === c && !e.past && !isReleased(e)).length}</span>
           </button>
         ))}
-        <button type="button" onClick={() => goMethod("eventcalendar")} className="ml-auto py-1.5 text-xs text-[var(--accent)]">
+        <button type="button" onClick={() => goMethod("eventcalendar")} className="ml-auto py-1.5 text-xs text-[var(--accent-text)]">
           大事日历怎么用 →
         </button>
       </div>
-      <div className="mt-3 grid gap-2 sm:grid-cols-2" aria-label="临时公告类事件状态">
+      <div className="mt-3 card-grid cg2" aria-label="临时公告类事件状态">
         {[
           { label: "OPEC / OPEC+ 会议", hit: all.filter((e) => !e.past && !isReleased(e) && e.title.includes("OPEC")).sort((a, b) => a.date.localeCompare(b.date))[0], note: "临时公告制，无固定排期" },
           { label: "美国国债拍卖", hit: all.filter((e) => !e.past && !isReleased(e) && e.title.includes("国债拍卖")).sort((a, b) => a.date.localeCompare(b.date))[0], note: "财政部按季排期" },
@@ -3740,7 +4465,7 @@ function CalendarView({ data, goMethod }: { data: Dashboard; goMethod: (id: stri
         ))}
       </div>
       {upcoming.length === 0 ? (
-        <p className="py-10 text-center text-sm text-[var(--dim)]">该分类下暂无未来事件。点右上角刷新可更新日历。</p>
+        <p className="py-10 text-center text-sm text-[var(--dim)]">暂无未来事件</p>
       ) : (
         [...byDate.entries()].map(([date, items]) => {
           const du = daysUntil(date);
@@ -3748,11 +4473,11 @@ function CalendarView({ data, goMethod }: { data: Dashboard; goMethod: (id: stri
             <div key={date} className="mt-5">
               <h3 className="text-sm font-semibold text-[var(--text)]">
                 {date} <span className="ml-1 font-normal text-[var(--dim)]">{weekday(date)}</span>
-                <span className={`ml-2 rounded-full px-2 py-0.5 text-xs font-medium ${du === 0 ? "bg-[var(--up)]/15 text-[var(--up)]" : du === 1 ? "bg-[#c9a227]/15 text-[#8a6d1c] dark:text-[#d3a94e]" : "bg-[var(--border)]/60 text-[var(--dim)]"}`}>
+                <span className={`ml-2 rounded-md px-2 py-0.5 text-xs font-medium ${du === 0 ? "bg-[var(--up)]/15 text-[var(--up)]" : du === 1 ? "bg-[#c9a227]/15 text-[#8a6d1c] dark:text-[#d3a94e]" : "bg-[var(--border)]/60 text-[var(--dim)]"}`}>
                   {du === 0 ? "就是今天" : du === 1 ? "明天" : `${du} 天后`}
                 </span>
               </h3>
-              <div className="mt-2 grid gap-3 lg:grid-cols-2">{items.map((e) => card(e))}</div>
+              <div className="mt-2 grid gap-2">{items.map((e) => card(e))}</div>
             </div>
           );
         })
@@ -3760,10 +4485,10 @@ function CalendarView({ data, goMethod }: { data: Dashboard; goMethod: (id: stri
       {past.length > 0 ? (
         <div className="mt-8">
           <h3 className="text-sm font-semibold text-[var(--dim)]">已过去（近 10 天，自动沉底）</h3>
-          <div className="mt-2 grid gap-3 lg:grid-cols-2">{past.map((e) => card(e, true))}</div>
+          <div className="mt-2 grid gap-2">{past.map((e) => card(e, true))}</div>
         </div>
       ) : null}
-      <p className="mt-6 text-xs leading-relaxed text-[var(--dim)]">覆盖说明：两个月开外的部分日期为按发布惯例推算（标「日期为推算」），进入两周窗口后由日历源确切日期替换；OPEC 会议与国债拍卖无固定排期，进入窗口时自动出现。</p>
+      <p className="mt-4 text-xs leading-relaxed text-[var(--dim)]">覆盖说明：两个月开外的部分日期为按发布惯例推算（标「日期为推算」），进入两周窗口后由日历源确切日期替换；OPEC 会议与国债拍卖无固定排期，进入窗口时自动出现。</p>
     </section>
   );
 }
@@ -3774,25 +4499,51 @@ function CalendarView({ data, goMethod }: { data: Dashboard; goMethod: (id: stri
 
 function MethodLibrary() {
   const groups = [...new Set(METHODS.map((m) => m.group))];
+  const [q, setQ] = useState("");
+  const [grp, setGrp] = useState<string | null>(null);
+  const kw = q.trim().toLowerCase();
+  const match = (m: (typeof METHODS)[number]) =>
+    (!grp || m.group === grp) &&
+    (!kw || m.name.toLowerCase().includes(kw) || m.plain.toLowerCase().includes(kw) || m.read.toLowerCase().includes(kw));
+  const shown = METHODS.filter((m) => m.id !== "seedlib").filter(match);
   return (
     <section>
-      <SectionHead
-        title="方法库 · 白话讲解"
-
-      />
-      {groups.map((g) => (
+      <SectionHead title="方法库" />
+      <div className="sticky top-[132px] z-10 -mx-1 mt-2 bg-[var(--bg)]/95 px-1 py-2 backdrop-blur sm:top-[78px]">
+        <input
+          type="search" value={q} onChange={(e) => setQ(e.target.value)}
+          placeholder="搜索方法（如：百分位、回撤、PE）" aria-label="搜索方法库"
+          className="w-full rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)] placeholder:text-[var(--dim)]"
+        />
+        <div className="no-scrollbar mt-2 flex gap-1.5 overflow-x-auto" role="group" aria-label="方法分类">
+          {[null, ...groups].map((g) => (
+            <button key={g ?? "all"} type="button" aria-pressed={grp === g} onClick={() => setGrp(g)}
+              className={`shrink-0 rounded-full px-2.5 py-1 text-xs ${grp === g ? "bg-[var(--accent)] font-medium text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}>
+              {g ?? "全部"}<span className="ml-1 opacity-70">{g ? METHODS.filter((m) => m.id !== "seedlib" && m.group === g).length : METHODS.filter((m) => m.id !== "seedlib").length}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+      {shown.length === 0 ? (
+        <div className="mt-3"><EmptyState title="无匹配方法" reason={`没有找到与「${q}」相关的方法，换个关键词或清除分类筛选`} /></div>
+      ) : groups.filter((g) => shown.some((m) => m.group === g)).map((g) => (
         <div key={g} className="mt-5">
-          <h3 className="text-sm font-semibold tracking-wide text-[var(--dim)]">{g}</h3>
-          <div className="mt-2 grid gap-3 md:grid-cols-2">
-            {METHODS.filter((m) => m.group === g).map((m) => (
-              <article key={m.id} id={`method-${m.id}`} className="scroll-mt-40 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
-                <h4 className="font-serif-sc text-base font-bold text-[var(--text)]">{m.name}</h4>
-                <p className="mt-2 text-sm leading-relaxed text-[var(--text)]">{m.plain}</p>
-                <p className="mt-2 border-t border-[var(--border)] pt-2 text-sm leading-relaxed text-[var(--dim)]">
+          <h3 className="text-[13px] font-semibold tracking-wide text-[var(--dim)]">{g} · {shown.filter((m) => m.group === g).length} 篇</h3>
+          <div className="mt-2 card-grid cg-md2">
+            {shown.filter((m) => m.group === g).map((m) => (
+              <details key={m.id} id={`method-${m.id}`} className="hover-lift scroll-mt-40 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1 open:col-span-full">
+                <summary className="flex items-center justify-between gap-2 py-1.5 text-sm font-medium text-[var(--text)]">
+                  <span className="min-w-0"><span className="block truncate">{m.name}</span><span className="block truncate text-xs font-normal text-[var(--dim)]">{m.group} · {m.plain.split("。")[0]}。</span></span>
+                  <span aria-hidden className="text-xs text-[var(--dim)]">▸</span>
+                </summary>
+                <div className="max-w-[72ch]">
+                <p className="pb-2 text-sm leading-[1.8] text-[var(--text)]"><span className="mb-0.5 block text-xs font-semibold tracking-wide text-[var(--dim)]">是什么</span>{m.plain}</p>
+                <p className="border-t border-[var(--border)] py-2 text-sm leading-[1.8] text-[var(--dim)]">
                   <span className="font-medium text-[var(--text)]">怎么看：</span>
                   {m.read}
                 </p>
-              </article>
+                </div>
+              </details>
             ))}
           </div>
         </div>
@@ -3826,7 +4577,7 @@ function ChLine({
   lines,
   log = false,
   hline,
-  height = 150,
+  height = 190,
   yFmt,
 }: {
   lines: { pts: [string, number][]; color: string }[];
@@ -3859,7 +4610,8 @@ function ChLine({
   const lastX = lastLine[lastLine.length - 1]?.[0] ?? "";
   return (
     <div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height }} role="img" aria-label="走势图">
+      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="block w-full" style={{ height, width: "100%" }} role="img" aria-label="走势图">
+        {[0.25, 0.5, 0.75].map((f) => (<line key={f} x1={pad} x2={W - pad} y1={pad + (H - pad * 2) * f} y2={pad + (H - pad * 2) * f} stroke="var(--border)" strokeWidth="1" strokeDasharray="3 3" opacity={0.6} />))}
         {hline !== undefined ? (
           <line x1={pad} x2={W - pad} y1={Y(hline)} y2={Y(hline)} stroke="var(--dim)" strokeWidth="1" strokeDasharray="4 4" opacity={0.7} />
         ) : null}
@@ -3874,7 +4626,7 @@ function ChLine({
           />
         ))}
       </svg>
-      <div className="mt-0.5 flex items-center justify-between text-[11px] text-[var(--dim)]">
+      <div className="mt-0.5 flex items-center justify-between text-xs text-[var(--dim)]">
         <span>{firstX}</span>
         <span>
           纵轴 {fmtY(rawLo)} – {fmtY(rawHi)}
@@ -3886,7 +4638,7 @@ function ChLine({
   );
 }
 
-function ChBars({ items, height = 150 }: { items: { label: string; value: number }[]; height?: number }) {
+function ChBars({ items, height = 190 }: { items: { label: string; value: number }[]; height?: number }) {
   if (items.length < 2) return null;
   const W = 640;
   const H = height;
@@ -3895,8 +4647,8 @@ function ChBars({ items, height = 150 }: { items: { label: string; value: number
   const bw = W / items.length;
   return (
     <div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height }} role="img" aria-label="年度涨跌柱状图">
-        <line x1={0} x2={W} y1={zeroY} y2={zeroY} stroke="var(--dim)" strokeWidth="1" opacity={0.6} />
+      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="block w-full" style={{ height, width: "100%" }} role="img" aria-label="年度涨跌柱状图">
+        <line x1={0} x2={W} y1={zeroY} y2={zeroY} stroke="var(--text)" strokeWidth="1.5" opacity={0.75} />
         {items.map((it, i) => {
           const h = (Math.abs(it.value) / maxAbs) * (H / 2 - 6);
           return (
@@ -3912,8 +4664,8 @@ function ChBars({ items, height = 150 }: { items: { label: string; value: number
           );
         })}
       </svg>
-      <div className="mt-0.5 flex items-center justify-between text-[11px] text-[var(--dim)]">
-        <span>{items[0]?.label}</span>
+      <div className="mt-0.5 flex items-center justify-between text-xs text-[var(--dim)]">
+        <span>{items[0]?.label} · 横线为零轴</span>
         <span>
           峰值 {hp(Math.max(...items.map((i) => i.value)))} / 谷值 {hp(Math.min(...items.map((i) => i.value)))}
         </span>
@@ -3925,8 +4677,8 @@ function ChBars({ items, height = 150 }: { items: { label: string; value: number
 
 function ChSection({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="min-w-0 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
-      <h3 className="font-serif-sc text-base font-bold text-[var(--text)]">{title}</h3>
+    <section className="min-w-0 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+      <h3 className="text-[16px] font-semibold text-[var(--text)]">{title}</h3>
       <div className="mt-3">{children}</div>
     </section>
   );
@@ -3934,10 +4686,10 @@ function ChSection({ title, children }: { title: string; children: ReactNode }) 
 
 function ChStat({ label, value, sub, pct }: { label: string; value: string; sub?: string; pct?: number | null }) {
   return (
-    <div className="rounded-lg bg-[var(--surface-2)] px-3 py-2">
-      <div className="text-[11px] text-[var(--dim)]">{label}</div>
+    <div className="rounded-md bg-[var(--surface-2)] px-3 py-2">
+      <div className="text-xs text-[var(--dim)]">{label}</div>
       <div className="mt-0.5 font-serif-sc text-base font-bold leading-tight text-[var(--text)]">{value}</div>
-      {sub ? <div className="mt-0.5 text-[11px] leading-snug text-[var(--dim)]">{sub}</div> : null}
+      {sub ? <div className="mt-0.5 text-xs leading-snug text-[var(--dim)]">{sub}</div> : null}
       {/* pct: valuation percentile on the standard coloured scale
           (high PE percentile = expensive = red end). Only the CAPE /
           TTM PE stats pass it. */}
@@ -3951,10 +4703,23 @@ function ChStat({ label, value, sub, pct }: { label: string; value: string; sub?
 }
 
 function ChStatsRow({ items }: { items: { label: string; value: string; sub?: string; pct?: number | null }[] }) {
+  // Columns follow the item count so the row always fills edge to
+  // edge (3 items = 3 equal columns, never 3/4 of a row with a void;
+  // on phones 3 items = first full-width + two halves).
+  const cls =
+    items.length === 3
+      ? "grid grid-cols-2 gap-2 sm:grid-cols-3"
+      : items.length === 2
+        ? "grid grid-cols-2 gap-2"
+        : items.length === 1
+          ? "grid grid-cols-1 gap-2"
+          : "grid grid-cols-2 gap-2 sm:grid-cols-4";
   return (
-    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-      {items.map((it) => (
-        <ChStat key={it.label} {...it} />
+    <div className={cls}>
+      {items.map((it, i) => (
+        <div key={it.label} className={items.length === 3 && i === 0 ? "col-span-2 sm:col-span-1" : ""}>
+          <ChStat {...it} />
+        </div>
       ))}
     </div>
   );
@@ -3998,18 +4763,10 @@ function ChronicleView({
   const chapters = ["卷一 · 世纪回报", "卷二 · 估值锚点", "卷三 · 危机节奏", "卷四 · 内部骨骼", "卷五 · 板块卷"];
 
   if (!data) {
-    return <p className="py-16 text-center text-sm text-[var(--dim)]">正在读取编年史静态库…</p>;
+    return <div className="chart-frame animate-pulse rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]" role="status" aria-label="编年史加载中" />;
   }
   if (!data.hasData) {
-    return (
-      <div className="py-16 text-center">
-        <h2 className="font-serif-sc text-xl font-bold text-[var(--text)]">编年史静态库还没有数据</h2>
-        <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">
-          点页面右上角「刷新数据」，「美股编年史」分块会把 historyofmarket.com 的开放数据集（CC BY 4.0）一次性种子入库；
-          之后每次刷新只按 manifest 哈希拉取真正变了的数据集，未变的直接跳过。
-        </p>
-      </div>
-    );
+    return <EmptyState reason="编年史数据暂未就绪" eta="下次定时刷新后" last={stageInfo ? fmtBjTime(stageInfo.finishedAt) : undefined} />;
   }
 
   // ---- shared parsed series -------------------------------------------
@@ -4030,18 +4787,18 @@ function ChronicleView({
   return (
     <div>
       <SectionHead
-        title="美股编年史 · 一百年的标普 500"
+        title="美股编年史"
 
       />
       <div className="mb-4 flex flex-wrap gap-1.5">
         <button type="button" onClick={() => goView("history")} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]">
-          活数据：历史回撤 →
+          历史回撤 →
         </button>
         <button type="button" onClick={() => goView("signals")} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text)]">
           活数据：决策信号 →
         </button>
       </div>
-      <div className="mb-4 flex flex-wrap gap-1.5" role="tablist" aria-label="编年史分卷">
+      <div className="sticky top-[132px] z-10 mb-4 flex flex-wrap gap-1.5 bg-[var(--bg)]/95 py-2 backdrop-blur sm:top-[78px]" role="tablist" aria-label="编年史分卷">
         {chapters.map((c, i) => (
           <button
             key={c}
@@ -4049,14 +4806,29 @@ function ChronicleView({
             role="tab"
             aria-selected={chapter === i}
             onClick={() => setChapter(i)}
-            className={`rounded-full px-3 py-1.5 text-xs font-medium ${chapter === i ? "bg-[var(--accent)] text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium ${chapter === i ? "bg-[var(--accent)] text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}
           >
             {c}
           </button>
         ))}
       </div>
 
-      <div className="grid gap-3 grid-cols-[minmax(0,1fr)]">
+      {(() => {
+        const notes: string[] = [];
+        for (const v of Object.values(D)) {
+          const r = hRec(v);
+          const rec = hRec(r["ttmPeReconciliation"]);
+          if (typeof rec["caliberNote"] === "string" && rec["caliberNote"] && !notes.includes(rec["caliberNote"])) notes.push(rec["caliberNote"]);
+          const dq = hRec(r["dataQuality"]);
+          if (typeof dq["note"] === "string" && dq["note"] && !notes.includes(dq["note"])) notes.push(dq["note"]);
+        }
+        return notes.length ? (
+          <ul className="mb-3 space-y-1 rounded-[var(--radius)] border border-[var(--gold)]/50 bg-[var(--gold)]/10 p-3 text-xs leading-relaxed text-[var(--text)]">
+            {notes.map((n) => <li key={n}>口径/数据标注：{n}</li>)}
+          </ul>
+        ) : null;
+      })()}
+      <div className="chronicle-prose grid gap-2 grid-cols-[minmax(0,1fr)]">
         {chapter === 0 ? (
           <>
             <ChSection
@@ -4075,7 +4847,7 @@ function ChronicleView({
                 <ChBars items={aSeries.filter((r) => !r.ytd).map((r) => ({ label: String(r.year), value: r.value }))} />
               </div>
               {aSeries.some((r) => r.ytd) ? (
-                <p className="mt-2 text-[11px] text-[var(--dim)]">
+                <p className="mt-2 text-xs text-[var(--dim)]">
                   {aSeries[aSeries.length - 1]?.year} 年至今（未完整年度）：{hp(aSeries[aSeries.length - 1]?.value ?? null)}，未计入上面的涨跌家数。
                 </p>
               ) : null}
@@ -4136,7 +4908,7 @@ function ChronicleView({
                     <div className="flex flex-wrap items-center gap-2 text-sm">
                       <label className="flex items-center gap-1.5 text-[var(--dim)]">
                         买入年末
-                        <select value={b} onChange={(e) => setBuyYear(Number(e.target.value))} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]" aria-label="买入年份">
+                        <select value={b} onChange={(e) => setBuyYear(Number(e.target.value))} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]" aria-label="买入年份">
                           {years.slice(0, -1).map((y) => (
                             <option key={y} value={y}>{y}</option>
                           ))}
@@ -4144,7 +4916,7 @@ function ChronicleView({
                       </label>
                       <label className="flex items-center gap-1.5 text-[var(--dim)]">
                         卖出年末
-                        <select value={sl} onChange={(e) => setSellYear(Number(e.target.value))} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]" aria-label="卖出年份">
+                        <select value={sl} onChange={(e) => setSellYear(Number(e.target.value))} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[var(--text)]" aria-label="卖出年份">
                           {years.slice(1).map((y) => (
                             <option key={y} value={y}>{y}</option>
                           ))}
@@ -4153,7 +4925,7 @@ function ChronicleView({
                     </div>
                     {sl > b && span.length > 0 ? (
                       <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                        <ChStat label="持有年数" value={`${span.length} 年`} />
+                        <div className="col-span-2 sm:col-span-1"><ChStat label="持有年数" value={`${span.length} 年`} /></div>
                         <ChStat label="累计全收益" value={hp((prod - 1) * 100)} />
                         <ChStat label="年化全收益" value={hp(cagr, 2)} />
                       </div>
@@ -4216,7 +4988,7 @@ function ChronicleView({
                       ]}
                     />
                     <div className="mt-3">
-                      <ChLine lines={[{ pts, color: "var(--accent)" }]} log height={170} />
+                      <ChLine lines={[{ pts, color: "var(--accent)" }]} log height={190} />
                     </div>
                   </div>
                 );
@@ -4380,7 +5152,7 @@ function ChronicleView({
                         </tbody>
                       </table>
                     </ScrollHint>
-                    <p className="mt-1.5 text-[11px] text-[var(--dim)]">仅列最近 15 年；全样本计数见上方徽章。</p>
+                    <p className="mt-1.5 text-xs text-[var(--dim)]">仅列最近 15 年；全样本计数见上方徽章。</p>
                   </div>
                 );
               })()}
@@ -4429,7 +5201,7 @@ function ChronicleView({
                         ))}
                       </tbody>
                     </table>
-                    <p className="mt-1.5 text-[11px] text-[var(--dim)]">按跌幅列前 15 次；名册共 {hArr(ddDs["drawdowns"]).length} 次。逐标的的回撤事件全表在「历史回撤」页。</p>
+                    <p className="mt-1.5 text-xs text-[var(--dim)]">按跌幅列前 15 次；名册共 {hArr(ddDs["drawdowns"]).length} 次。逐标的的回撤事件全表在「历史回撤」页。</p>
                   </ScrollHint>
                 );
               })()}
@@ -4529,7 +5301,7 @@ function ChronicleView({
                 };
                 return (
                   <ScrollHint className="overflow-x-auto" fadeBg="var(--bg)">
-                    <table className="w-full min-w-[680px] text-[11px]">
+                    <table className="w-full min-w-[680px] text-xs">
                       <thead>
                         <tr className="text-[var(--dim)]">
                           <th className="py-1 pr-1 text-left font-medium">年份</th>
@@ -4570,7 +5342,7 @@ function ChronicleView({
                         </tr>
                       </tbody>
                     </table>
-                    <p className="mt-1.5 text-[11px] text-[var(--dim)]">热力图为最近 {years.length} 年；上涨概率为数据集 2000 年以来全样本口径。</p>
+                    <p className="mt-1.5 text-xs text-[var(--dim)]">热力图为最近 {years.length} 年；上涨概率为数据集 2000 年以来全样本口径。</p>
                   </ScrollHint>
                 );
               })()}
@@ -4589,14 +5361,13 @@ function ChronicleView({
                   .map((r) => hRec(r))
                   .filter((r) => hNum(r["weight"]) !== null)
                   .sort((a, b) => (hNum(b["weight"]) ?? 0) - (hNum(a["weight"]) ?? 0));
-                const maxW = Math.max(...sectors.map((r) => hNum(r["weight"]) ?? 0), 1);
                 return (
                   <div className="space-y-1.5">
                     {sectors.map((sec) => (
                       <div key={hStr(sec["id"])} className="flex items-center gap-2 text-xs">
                         <span className="w-20 shrink-0 font-medium text-[var(--text)]">{hStr(sec["name"])}</span>
                         <div className="h-4 flex-1 overflow-hidden rounded bg-[var(--border)]/40">
-                          <div className="h-full" style={{ width: `${((hNum(sec["weight"]) ?? 0) / maxW) * 100}%`, backgroundColor: hStr(sec["color"]) || "var(--accent)" }} />
+                          <div className="h-full" style={{ width: `${Math.min(100, hNum(sec["weight"]) ?? 0)}%`, backgroundColor: hStr(sec["color"]) || "var(--accent)" }} />
                         </div>
                         <span className="w-12 shrink-0 text-right font-medium text-[var(--text)]">{fmt(hNum(sec["weight"]) ?? 0, 1)}%</span>
                         <span className="hidden w-44 shrink-0 truncate text-[var(--dim)] sm:block">{hArr(sec["examples"]).map((e) => hStr(e)).join(" · ")}</span>
@@ -4712,9 +5483,10 @@ function ChronicleView({
                 const members = hArr(ai["members"]).map((r) => hRec(r));
                 const refs = hArr(ai["reference_1999"]).map((r) => hRec(r));
                 return (
-                  <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="card-grid cg2">
                     <div>
                       <div className="mb-1 text-xs font-medium text-[var(--text)]">现在（数据集最新快照）</div>
+                      <p className="mb-1 text-xs text-[var(--dim)]">「—」= 数据集未提供该项（非零、非估算）；TTM 与远期口径不同，不直接相减。</p>
                       <table className="w-full text-xs">
                         <thead>
                           <tr className="border-b border-[var(--border)] text-left text-[var(--dim)]">
@@ -4812,7 +5584,17 @@ function ChronicleView({
                         );
                       })}
                     </div>
-                    <p className="mt-2 text-[11px] text-[var(--dim)]">数据集共记录 {changes.length} 次调整。</p>
+                    <details className="mt-2">
+                      <summary className="cursor-pointer py-1 text-xs font-medium text-[var(--accent-text)]">全部 {changes.length} 次调整（展开）▸</summary>
+                      <div className="mt-1 max-h-[320px] space-y-1.5 overflow-auto">
+                        {[...changes].reverse().map((c, i) => { const add = hRec(c["addition"]); const rem = hRec(c["removal"]); return (
+                          <div key={i} className="flex flex-wrap items-baseline gap-x-2 text-xs">
+                            <span className="shrink-0 text-[var(--dim)]">{hStr(c["effectiveDate"])}</span>
+                            {hStr(add["ticker"]) ? <span className="text-[var(--text)]">调入 <span className="font-medium">{hStr(add["ticker"])}</span> {hStr(add["name"])}</span> : null}
+                            {hStr(rem["ticker"]) ? <span className="text-[var(--dim)]">调出 {hStr(rem["ticker"])} {hStr(rem["name"])}</span> : null}
+                          </div> ); })}
+                      </div>
+                    </details>
                   </div>
                 );
               })()}
@@ -4837,7 +5619,7 @@ function ChronicleView({
                   role="tab"
                   aria-selected={sectorTab === id}
                   onClick={() => setSectorTab(id)}
-                  className={`rounded-full px-3 py-1.5 text-xs font-medium ${sectorTab === id ? "bg-[var(--accent)] text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium ${sectorTab === id ? "bg-[var(--accent)] text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}
                 >
                   {label}
                 </button>
@@ -4871,7 +5653,7 @@ function ChronicleView({
                             </div>
                           ))}
                         </div>
-                        <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+                        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
                           存储子行业在 SOX 里只有美光一家——常说的「存储三家」（美光、三星、SK 海力士）里另两家不在美股指数内，看存储周期要把韩股一起看。
                         </p>
                       </div>
@@ -4903,7 +5685,7 @@ function ChronicleView({
                         <div className="mt-3">
                           <ChBars items={items} height={120} />
                         </div>
-                        <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                        <div className="mt-3 card-grid cg-sm3">
                           {(
                             [
                               ["sox_vs_spx", "SOX / 标普 500"],
@@ -4965,7 +5747,7 @@ function ChronicleView({
                           </table>
                         ) : null}
                         {refs.length ? (
-                          <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+                          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
                             1999 年标杆（峰值远期 PE）：{refs.map((r) => `${hStr(r["ticker"])} ${hNum(r["peakForwardPE"]) ?? "—"}×（${hStr(r["peakDate"])}）`).join(" · ")}
                           </p>
                         ) : null}
@@ -5032,7 +5814,7 @@ function ChronicleView({
                     const moved = hArr(rc["moved_out"]).map((r) => hRec(r));
                     const stayed = hArr(rc["stayed_in"]).map((r) => hRec(r));
                     return (
-                      <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="card-grid cg2">
                         <div>
                           <div className="mb-1 text-xs font-medium text-[var(--text)]">搬出科技板块（{hStr(rc["effective_date"])} 生效）</div>
                           <div className="space-y-1">
@@ -5142,7 +5924,7 @@ function ChronicleView({
                       );
                     };
                     return (
-                      <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="card-grid cg2">
                         {col("casualties", "消失 / 被吞并")}
                         {col("survivors", "挺过危机")}
                       </div>
@@ -5301,7 +6083,7 @@ function ChronicleView({
                       );
                     };
                     return (
-                      <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="card-grid cg2">
                         {col("casualties", "消失的五家")}
                         {col("survivors", "挺过的五家")}
                       </div>
@@ -5317,7 +6099,7 @@ function ChronicleView({
                         .filter((r) => hNum(r["value"]) !== null && r["ytd"] !== true)
                         .map((r) => ({ label: String(hNum(r["year"]) ?? ""), value: hNum(r["value"])! }));
                     return (
-                      <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="card-grid cg2">
                         <div>
                           <div className="mb-1 text-xs font-medium text-[var(--text)]">XLY 可选消费</div>
                           <ChBars items={barsOf("consumer/xly-annual-returns")} height={110} />
@@ -5336,16 +6118,265 @@ function ChronicleView({
         ) : null}
       </div>
 
-      <footer className="mt-4 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] p-3 text-[11px] leading-relaxed text-[var(--dim)]">
+      <details className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3 text-xs leading-relaxed text-[var(--dim)]">
+        <summary className="text-xs font-medium">数据来源 ▸</summary>
+        <p className="mt-1">
         数据来源：History of Market（historyofmarket.com）公开发布的 JSON 数据集，数据许可 CC BY 4.0（署名复用）；
         {data.siteTotal > 0
           ? `来源站共发布 ${data.siteTotal} 个数据集，本台精选入库 ${data.storedCount} 个（即上方五卷所用），其余暂未收录；`
           : `本台已入库 ${data.storedCount} 个数据集（即上方五卷所用）；`}
         数据集生成于 {data.generatedAt ? data.generatedAt.replace("T", " ").slice(0, 16) : "—"}（UTC）
-        {stageInfo ? `；本模块入库于 ${new Date(stageInfo.finishedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}（${stageInfo.detail}）` : ""}。
-        本页只搬运数据与图表口径，白话讲解为管控台自撰，未复制原文长文。个别数据集的口径（如远期 PE 标杆、年内回撤平均）以数据集自身发布值为准，与其他来源可能略有差异。
-      </footer>
+        {stageInfo ? `；本模块入库于 ${fmtBjTime(stageInfo.finishedAt)}（北京时间，${stageInfo.detail}）` : ""}。
+        
+      </p>
+      </details>
     </div>
+  );
+}
+
+
+// ---------------------------------------------------------------------------
+// 首屏决策台：市场状态一句话 + 信号灯计数 + 近期事件 + 异动榜。
+// 全部由 getDashboard 已有字段拼装，不新增数据口径。
+// ---------------------------------------------------------------------------
+
+const ASSET_VIEW: Record<string, View> = {
+  us: "us", uswatch: "us", ussec: "ussec", usdiv: "usdiv",
+  cn: "cn", cnsec: "cnsec", hk: "hk", gold: "gold", macro: "macro",
+};
+
+/** Overview refresh-failure notice: ONE collapsed yellow bar, grouped
+ *  counts by inferred source; full detail only on expand. The old
+ *  red wall listed every failure inline on the first screen. */
+function RefreshNotice({ detail, lastSuccess }: { detail: string; lastSuccess?: string }) {
+  const [open, setOpen] = useState(false);
+  const segs = detail.split("；").map((x) => x.trim()).filter(Boolean);
+  const sourceOf = (seg: string): string => {
+    if (/yahoo|雅虎/i.test(seg)) return "Yahoo（行情）";
+    if (/东财|东方财富/.test(seg)) return "东财（行情/债券）";
+    if (/fred|美联储/i.test(seg)) return "美联储数据库（华尔街/宏观）";
+    if (/cnn|恐惧|贪婪/i.test(seg)) return "CNN（情绪）";
+    if (/finra/i.test(seg)) return "FINRA（保证金）";
+    if (/日历|财报|事件/.test(seg)) return "大事日历";
+    if (/国债|收益率|债券|利率|shibor/i.test(seg)) return "债券/资金面";
+    if (/云图|成分/.test(seg)) return "云图";
+    if (/行情|价格|指数|股票|ETF|标的/.test(seg)) return "行情";
+    const head = seg.split(/[:：\s]/)[0]?.trim();
+    return head && head.length <= 8 ? head : "其他模块";
+  };
+  const causeOf = (seg: string): string => {
+    if (/timeout|timed out|超时|ETIMEDOUT|deadline/i.test(seg)) return "请求超时";
+    if (/ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|network|连接|socket|TLS|SSL|certificate/i.test(seg)) return "连接失败";
+    const http = /\b(4\d\d|5\d\d)\b/.exec(seg);
+    if (http) return `HTTP ${http[1]}（源站拒绝/报错）`;
+    if (/429|rate.?limit|限流|too many/i.test(seg)) return "被限流";
+    if (/parse|JSON|解析|unexpected|invalid/i.test(seg)) return "返回内容解析失败";
+    if (/empty|no data|暂无|缺失|missing|null/i.test(seg)) return "源站无数据返回";
+    if (/403|forbidden|blocked|拦截|验证码/i.test(seg)) return "被源站拦截";
+    return "拉取失败";
+  };
+  // Dedupe identical segments, merging counts (item 5).
+  const dedup = new Map<string, number>();
+  for (const seg of segs) dedup.set(seg, (dedup.get(seg) ?? 0) + 1);
+  const groups = new Map<string, { seg: string; n: number }[]>();
+  for (const [seg, n] of dedup) {
+    const k = sourceOf(seg);
+    groups.set(k, [...(groups.get(k) ?? []), { seg, n }]);
+  }
+  const summary = [...groups.entries()].map(([k, v]) => `${k}×${v.reduce((a, x) => a + x.n, 0)}`).join(" · ");
+  return (
+    <div className="mt-2 rounded-[var(--radius)] border border-[var(--warn)]/50 bg-[var(--warn)]/10 px-3 py-1 text-xs text-[var(--warn)]">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex w-full cursor-pointer flex-wrap items-baseline gap-x-2 py-1 text-left"
+        aria-label={`数据更新有 ${segs.length} 项未成功，点击${open ? "收起" : "展开"}明细`}
+      >
+        <span aria-hidden>⚠</span>
+        <span className="font-medium">数据更新 {segs.length} 项未成功</span>
+        <span className="text-[var(--dim)]">{summary}</span>
+        {lastSuccess ? <span className="text-[var(--dim)]">最后成功 {lastSuccess}（北京时间）</span> : null}
+        <span className="ml-auto shrink-0 underline">{open ? "收起明细 ▾" : "展开明细 ▸"}</span>
+      </button>
+      {open ? (
+        <div className="space-y-2 pb-2 pt-1 leading-relaxed text-[var(--text)]">
+          {[...groups.entries()].map(([k, items]) => (
+            <div key={k}>
+              <div className="font-medium text-[var(--warn)]">受影响模块：{k}（{items.reduce((a, x) => a + x.n, 0)} 项{lastSuccess ? ` · 最后成功 ${lastSuccess}` : ""}）</div>
+              <ul className="list-disc pl-4 text-[var(--dim)]">
+                {items.map(({ seg, n }, i) => (
+                  <li key={i}>
+                    <span className="text-[var(--text)]">{causeOf(seg)}</span>
+                    {n > 1 ? <span> ×{n}</span> : null}
+                    
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+const ASSET_LABEL: Record<string, string> = { us: "美股", uswatch: "美股", ussec: "美股板块", usdiv: "美股红利", cn: "A股", cnsec: "A股板块", cnstyle: "A股风格", hk: "港股", gold: "黄金", bondetf: "债券ETF", credit: "信用债", macro: "宏观" };
+function DecisionStrip({ data, setView }: { data: Dashboard; setView: (v: View) => void }) {
+  const fg = data.fearGreed;
+  const vix = data.instruments.find((i: Instrument) => i.key === "vix");
+  const cn10 = data.hero.find((h: Dashboard["hero"][number]) => h.key === "cn10y");
+  const bt = data.bottomTop;
+  const live = data.signals.filter((x: Dashboard["signals"][number]) => !x.missing);
+  const cnt = (tones: string[]) => live.filter((x: Dashboard["signals"][number]) => tones.includes(x.tone)).length;
+  const buy = cnt(["buy", "add"]);
+  const reduce = cnt(["reduce"]);
+  const avoid = cnt(["avoid"]);
+  const hold = live.length - buy - reduce - avoid;
+  const events = data.calendar.events.filter((e: Dashboard["calendar"]["events"][number]) => !e.past).slice(0, 5);
+  const recentSignals = [...live].sort((x, y) => y.date.localeCompare(x.date) || Math.abs(y.score) - Math.abs(x.score)).slice(0, 2);
+  const bjToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
+  const eventDay = (date: string): string => {
+    const d = new Date(`${date}T00:00:00+08:00`);
+    if (Number.isNaN(d.getTime())) return date;
+    const diff = Math.round((Date.parse(`${date}T00:00:00+08:00`) - Date.parse(`${bjToday}T00:00:00+08:00`)) / 86_400_000);
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const wd = new Date(Date.UTC(yy ?? 1970, (mm ?? 1) - 1, dd ?? 1)).getUTCDay();
+    const rel = diff === 0 ? "今天" : diff === 1 ? "明天" : `周${"日一二三四五六"[wd]}`;
+    return `${date.slice(5)} ${rel}`;
+  };
+  // KPI segments (label + value), not one flat sentence: at 3-second
+  // glance distance the eye needs four anchored numbers, not prose.
+  const kpis: [string, string, string][] = [
+    fg && Number.isFinite(fg.score)
+      ? ["情绪", `${fgBand(fg.score).label} ${fg.score.toFixed(1)}`, `较前收 ${signed(fg.score - fg.prevClose, 1)}`]
+      : null,
+    vix ? ["VIX", fmt(vix.price, 1), `${vix.changePct != null ? `${signed(vix.changePct, 2)}% · ` : ""}${vix.date}`] : null,
+    bt?.composite != null && Number.isFinite(bt.composite)
+      ? ["抄底逃顶", `${bt.composite > 0 ? "+" : ""}${bt.composite} · ${bt.zone === "bottom" ? "抄底区" : bt.zone === "top" ? "逃顶区" : "中性"}`, bt.asOf ?? ""]
+      : null,
+    cn10 ? ["10年国债", `${fmt(cn10.value, 2)}%`, `${cn10.changePct != null ? `${signed(cn10.changePct, 1)}bp · ` : ""}${cn10.date}`] : null,
+  ].filter((x): x is [string, string, string] => x !== null);
+  const ranked = data.instruments
+    .filter((i: Instrument) => i.changePct != null && Number.isFinite(i.changePct) && i.asset !== "macro")
+    .sort((a: Instrument, b: Instrument) => (b.changePct ?? 0) - (a.changePct ?? 0));
+  const gainers = ranked.slice(0, 5);
+  // Small universes (<10 names) used to list the same instrument as
+  // both a top gainer and a top loser; losers exclude gainers.
+  const gainerKeys = new Set(gainers.map((i) => i.key));
+  const losers = ranked.filter((i) => !gainerKeys.has(i.key)).slice(-5).reverse();
+  const panel = "hover-lift rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3";
+  const maxMove = Math.max(0.01, ...ranked.map((i) => Math.abs(i.changePct ?? 0)));
+  const label = "text-xs font-medium uppercase tracking-wider text-[var(--dim)]";
+  const moverRow = (i: Instrument) => (
+    <button
+      key={i.key}
+      type="button"
+      onClick={() => setView(ASSET_VIEW[i.asset] ?? "overview")}
+      className="mover-row relative flex w-full items-center gap-2 overflow-hidden border-b border-[var(--border)]/50 text-left last:border-0"
+    >
+      <span className="relative min-w-0 flex-1 truncate text-[13px] text-[var(--text)]">{i.name}<span className="ml-1.5 text-xs text-[var(--dim)]">{ASSET_LABEL[i.asset] ?? i.asset} · {i.date.slice(5)}</span></span>
+      <span aria-hidden className="relative hidden h-2 w-[72px] shrink-0 overflow-hidden rounded-sm bg-[var(--surface-2)] sm:block"><span className="absolute inset-y-0 left-0 rounded-sm" style={{ width: `${Math.min(100, (Math.abs(i.changePct ?? 0) / maxMove) * 100)}%`, background: (i.changePct ?? 0) >= 0 ? "var(--up)" : "var(--down)", opacity: 0.55 }} /></span>
+      <span className="relative shrink-0 text-xs tabular-nums text-[var(--dim)]">{fmt(i.price, Math.max(2, i.decimals))}{i.unit ? <span className="ml-0.5 text-xs">{i.unit}</span> : null}</span>
+      <span className={`relative w-[76px] shrink-0 text-right text-[13px] font-medium tabular-nums ${moveColor(i.changePct ?? 0)}`}>
+        {arrow(i.changePct)}{signed(i.changePct ?? 0, 2)}%
+      </span>
+    </button>
+  );
+  const lights: [string, string, number, string][] = [
+    ["▲", "买入", buy, "var(--up)"],
+    ["▽", "减仓", reduce, "var(--gold)"],
+    ["●", "观望", hold, "var(--dim)"],
+    ["▼", "回避", avoid, "var(--avoid)"],
+  ];
+  return (
+    <section aria-label="决策台" className="mb-3">
+      <div className="card-grid cg-lg3">
+        <div className={panel}>
+          <div className={label}>市场状态</div>
+          {kpis.length > 0 ? (
+            <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-2">
+              {kpis.map(([k, v, sub], i) => (
+                <span key={k} className={`flex min-w-0 flex-col ${kpis.length % 2 === 1 && i === kpis.length - 1 ? "col-span-2" : ""}`}>
+                  <span className="truncate text-xs leading-tight text-[var(--dim)]">{k}</span>
+                  <span className="truncate text-[20px] font-bold leading-tight tracking-tight tabular-nums text-[var(--text)]">{v}</span>
+                  <span className="h-4 truncate text-xs leading-4 tabular-nums text-[var(--dim)]">{sub}</span>
+                </span>
+              ))}
+            </div>
+          ) : (
+            <div className="mt-1.5 text-[15px] font-semibold text-[var(--dim)]">暂无数据</div>
+          )}
+          <div className="mt-auto pt-1.5 text-xs leading-snug text-[var(--dim)]">红涨绿跌 · 数值下小字为日变化与数据日期</div>
+        </div>
+        <button type="button" onClick={() => setView("signals")} className={`${panel} text-left`}>
+          <div className={label}>决策信号 · {signalCountText(data.signals)}</div>
+          <div className="mt-1.5 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            {lights.map(([mark, name, n, color]) => (
+              <span key={name} className="inline-flex items-baseline gap-1">
+                <span aria-hidden className="text-xs" style={{ color }}>{mark}</span>
+                <span className="text-xs text-[var(--dim)]">{name}</span>
+                <span className="text-[22px] font-bold leading-none tabular-nums text-[var(--text)]">{n}</span>
+              </span>
+            ))}
+          </div>
+          <div className="mt-2 flex h-1.5 overflow-hidden rounded-sm bg-[var(--surface-2)]" aria-hidden>
+            {lights.map(([, name, n, color]) =>
+              n > 0 ? <span key={name} style={{ width: `${(n / Math.max(1, live.length)) * 100}%`, background: color }} /> : null,
+            )}
+          </div>
+          {live.length > 0 ? (() => { const avg = live.reduce((a, x) => a + x.score, 0) / live.length; const pos = Math.min(100, Math.max(0, ((avg + 5) / 10) * 100)); return (
+            <div className="mt-2 text-xs text-[var(--dim)]">
+              <div className="flex justify-between"><span>平均得分（-5 回避 ←→ +5 买入）</span><span className="font-medium tabular-nums text-[var(--text)]">{avg >= 0 ? "+" : ""}{avg.toFixed(2)}</span></div>
+              <div className="relative mt-1 h-1.5 rounded-sm bg-[var(--surface-2)]" aria-hidden>
+                <span className="absolute inset-y-0 left-1/2 w-px bg-[var(--dim)]" />
+                <span className="absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--accent)]" style={{ left: `${pos}%` }} />
+              </div>
+            </div> ); })() : null}
+          <div className="mt-2 border-t border-[var(--border)]/60 pt-1.5 text-xs leading-snug text-[var(--dim)]">
+            <div className="font-medium text-[var(--text)]">最近更新信号</div>
+            {recentSignals.length > 0 ? recentSignals.map((x) => (
+              <div key={x.key} className="mt-0.5 flex h-5 items-baseline justify-between gap-2">
+                <span className="min-w-0 flex-1 truncate">{x.name}</span>
+                <span className="shrink-0 whitespace-nowrap"><span className={toneTextClass(x.tone)}>{toneMark(x.tone)} {x.verdict}</span> <span className="tabular-nums">{x.date}</span></span>
+              </div>
+            )) : <div className="mt-0.5">未接入</div>}
+          </div>
+          <div className="mt-auto pt-1 text-xs text-[var(--dim)]">图例 ▲买入 ▽减仓 ●观望 ▼回避（橙，非跌绿）</div>
+        </button>
+        <button type="button" onClick={() => setView("calendar")} className={`${panel} text-left`}>
+          <div className={label}>近期事件</div>
+          {events.length > 0 ? (
+            <ul className="mt-1 space-y-0.5">
+              {events.map((e) => (
+                <li key={`${e.date}-${e.title}`} className="flex h-[22px] items-baseline gap-2 text-[13px]">
+                  <span className="shrink-0 font-medium tabular-nums text-[var(--accent-text)]">{eventDay(e.date)}</span>
+                  <span className="min-w-0 flex-1 truncate leading-snug text-[var(--text)]" title={e.title}>{e.title}</span>
+                  <span className="shrink-0 whitespace-nowrap text-xs text-[var(--dim)]">
+                    {e.category}{e.impact === "High" ? " · 高影响" : e.impact === "Medium" ? " · 中影响" : e.impact === "Low" ? " · 低影响" : /美联储|FOMC|CPI|非农|议息/.test(e.title) ? " · 重要（按标题粗分）" : ""}
+                  </span>
+                  <span className="shrink-0 text-xs tabular-nums text-[var(--dim)]">{e.timeText}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="mt-1.5 text-[13px] text-[var(--dim)]">未接入未来事件 · 下次日历刷新后更新</div>
+          )}
+        </button>
+      </div>
+      {ranked.length > 0 ? (
+        <div className="mt-2 card-grid cg-md2">
+          <div className={panel}>
+            <div className={label}>异动榜 · 涨幅<span className="ml-2 font-normal normal-case tracking-normal">各标的最新交易日涨跌幅（美/A/港股时段不同）· 条长按榜内最大涨跌标尺</span></div>
+            <div className="mt-1">{gainers.map(moverRow)}</div>
+          </div>
+          <div className={panel}>
+            <div className={label}>异动榜 · 跌幅<span className="ml-2 font-normal normal-case tracking-normal">各标的最新交易日涨跌幅（美/A/港股时段不同）· 条长按榜内最大涨跌标尺</span></div>
+            <div className="mt-1">{losers.map(moverRow)}</div>
+          </div>
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -5360,6 +6391,7 @@ const NAV: { id: View; label: string }[] = [
   { id: "bonds", label: "债券" },
   { id: "us", label: "美股" },
   { id: "ussec", label: "美股板块" },
+  { id: "secval", label: "板块估值" },
   { id: "usdiv", label: "美股红利" },
   { id: "cn", label: "A股" },
   { id: "cnsec", label: "A股板块" },
@@ -5376,41 +6408,12 @@ const NAV: { id: View; label: string }[] = [
   { id: "methods", label: "方法库" },
 ];
 
-// ---------------------------------------------------------------------------
-// 分块刷新：点一次刷新 = 逐块在后台拉取。每一块是独立的服务端调用，拉到
-// 就入库、就重渲染那一块；没轮到的块继续显示缓存数据（每块的「更新于」
-// 时间会自己说话）；某块失败只标记那一块，旧数据保留、原因写明，可以
-// 单独重试失败块。进页面只读已入库的缓存，不触发任何外部拉取。
-// ---------------------------------------------------------------------------
+// 数据由服务端定时更新；页面只读已入库快照，不触发任何拉取。
 
-type RefreshStageId = "prices" | "yields" | "extras" | "margin" | "feargreed" | "pcr" | "pe" | "money" | "wallst" | "calendar" | "cloud-us" | "cloud-ndx" | "cloud-dow" | "cloud-rut" | "cloud-cn" | "chronicle" | "ai-hardware";
-
-const REFRESH_STAGES: { id: RefreshStageId; label: string }[] = [
-  { id: "prices", label: "行情与历史序列" },
-  { id: "yields", label: "国债收益率" },
-  { id: "money", label: "资金面利率" },
-  { id: "extras", label: "两融、成交额、南向与股息率" },
-  { id: "margin", label: "融资余额与保证金负债" },
-  { id: "feargreed", label: "恐惧与贪婪指数（CNN）" },
-  { id: "pcr", label: "期权 Put/Call（CBOE）" },
-  { id: "pe", label: "历史 PE（中证官网）" },
-  { id: "wallst", label: "华尔街宏观" },
-  { id: "calendar", label: "大事日历" },
-  { id: "cloud-us", label: "云图 · 美股" },
-  { id: "cloud-ndx", label: "云图 · 纳指 100" },
-  { id: "cloud-dow", label: "云图 · 道指" },
-  { id: "cloud-rut", label: "云图 · 罗素 2000" },
-  { id: "cloud-cn", label: "云图 · A股" },
-  { id: "chronicle", label: "美股编年史" },
-  { id: "ai-hardware", label: "AI 硬件现货价格" },
-];
-
-type StageState = "pending" | "running" | "ok" | "partial" | "error" | "skipped";
-
-/** Which refresh stage(s) feed each module page — drives the per-page
- *  「本页数据更新于」 line (modules not listed here render their own:
- *  云图/债券/华尔街/日历；总览与方法库不需要）。 */
+/** Per-page 「数据更新于」 stage mapping. */
 const FRESH_BY_VIEW: Partial<Record<View, [string, string][]>> = {
+  bonds: [["收益率曲线", "yields"], ["行情序列", "prices"]],
+  overview: [["行情序列", "prices"], ["收益率", "yields"]],
   us: [
     ["行情序列", "prices"],
     ["保证金负债（FINRA）", "margin"],
@@ -5459,16 +6462,8 @@ const FRESH_BY_VIEW: Partial<Record<View, [string, string][]>> = {
     ["保证金负债（FINRA）", "margin"],
   ],
   aihw: [["AI 硬件现货", "ai-hardware"]],
+  secval: [["板块估值（Siblis 月末）", "sector-valuation"]],
 };
-type RefreshRun = {
-  states: Partial<Record<RefreshStageId, StageState>>;
-  errors: Partial<Record<RefreshStageId, string[]>>;
-  summaries: Partial<Record<RefreshStageId, string>>;
-  current: RefreshStageId | null;
-  running: boolean;
-  finishedAt: string | null;
-};
-
 /** Display names for coverage-table series keys that are not
  *  instruments (PE pipelines, the CDB spread, and the v108 margin
  *  series). Falls back to the PE-pipeline naming, then the instrument
@@ -5558,12 +6553,9 @@ export function App() {
   });
   const watchPeByKey = new Map((watchPeQ.data?.items ?? []).map((it) => [it.key, it]));
   const watchPeStatus: WatchPeStatus = watchPeQ.isError ? "error" : watchPeQ.data ? "ready" : "loading";
-  const [run, setRun] = useState<RefreshRun | null>(null);
-  const [confirmRebuild, setConfirmRebuild] = useState(false);
   // M-P2-1: on phones the coverage list renders as cards, first 20 by
   // default; this toggles the full list. Desktop keeps the table.
   const [coverageExpanded, setCoverageExpanded] = useState(false);
-  const runRef = useRef(false);
 
   // Idle prefetch (2026-11-21): the module pages' on-demand reads are the
   // only nav cost left (measured: 美股 watchPe ~4.5s live Yahoo+EDGAR,
@@ -5588,7 +6580,6 @@ export function App() {
     const timer = window.setTimeout(() => {
       const kick = () => {
         if (cancelled || document.visibilityState !== "visible") return;
-        if (runRef.current) return; // refresh running — never compete
         void (async () => {
           const jobs: { key: string[]; skipView: View[]; fn: () => Promise<unknown> }[] = [
             { key: ["watchlistPe"], skipView: ["us"], fn: () => api.getWatchlistPe({}) },
@@ -5596,7 +6587,7 @@ export function App() {
             { key: ["cloud"], skipView: ["cloud", "cn"], fn: () => api.getCloud({}) },
           ];
           for (const job of jobs) {
-            if (cancelled || document.visibilityState !== "visible" || runRef.current) return;
+            if (cancelled || document.visibilityState !== "visible") return;
             if (job.skipView.includes(view)) continue; // that view's own query is already enabled
             const state = queryClient.getQueryState(job.key);
             if (state?.data !== undefined && Date.now() - state.dataUpdatedAt < 5 * 60_000) continue; // already fresh
@@ -5624,113 +6615,41 @@ export function App() {
     };
   }, [dashData, queryClient, view]);
 
-  // Bounded worker pool for stage refreshes (5 lanes): same limit as
-  // the server's mapPool in refreshData. Order of completion is
-  // nondeterministic by design — progress is driven by completed
-  // count (doneCount), never by queue position.
-  const REFRESH_POOL_SIZE = 5;
-  async function runStagePool<T>(items: T[], size: number, fn: (item: T) => Promise<void>): Promise<void> {
-    let next = 0;
-    const workers = Array.from({ length: Math.max(1, Math.min(size, items.length)) }, async () => {
-      for (;;) {
-        const i = next++;
-        if (i >= items.length) return;
-        await fn(items[i] as T);
-      }
-    });
-    await Promise.all(workers);
-  }
-
-  const startRefresh = async (only?: RefreshStageId[], rebuild = false) => {
-    if (runRef.current) return;
-    runRef.current = true;
-    // D-Lock: one runId per startRefresh invocation; the server lets
-    // this run's 5 pooled lanes join the same lock and refuses other
-    // runs with a skipped result.
-    const runId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const queue = REFRESH_STAGES.filter((s) => !only || only.includes(s.id));
-    setRun((prev) => {
-      const states: RefreshRun["states"] = only && prev ? { ...prev.states } : {};
-      const errors: RefreshRun["errors"] = only && prev ? { ...prev.errors } : {};
-      const summaries: RefreshRun["summaries"] = only && prev ? { ...prev.summaries } : {};
-      for (const s of queue) {
-        states[s.id] = "pending";
-        delete errors[s.id];
-        delete summaries[s.id];
-      }
-      return { states, errors, summaries, current: null, running: true, finishedAt: null };
-    });
-    await runStagePool(queue, REFRESH_POOL_SIZE, async (stage) => {
-      setRun((prev) => (prev ? { ...prev, current: stage.id, states: { ...prev.states, [stage.id]: "running" } } : prev));
-      try {
-        const r = await api.refreshStage({ stage: stage.id, rebuild: rebuild || undefined, runId, runTotal: queue.length });
-        setRun((prev) =>
-          prev
-            ? {
-                ...prev,
-                states: {
-                  ...prev.states,
-                  // D-Lock: a skipped stage is terminal but neither ok
-                  // nor a failure — the other run owns its data.
-                  // Three-way honesty (unchanged): a stage that landed
-                  // some data but still carries errors is "partial",
-                  // never plain "ok" — the title, badge and retry set
-                  // all key off this.
-                  [stage.id]: r.skipped === true ? "skipped" : r.errors.length > 0 ? (r.ok ? "partial" : "error") : "ok",
-                },
-                errors: r.errors.length > 0 ? { ...prev.errors, [stage.id]: r.errors } : prev.errors,
-                summaries: r.summary ? { ...prev.summaries, [stage.id]: r.summary } : prev.summaries,
-              }
-            : prev,
-        );
-      } catch (e) {
-        setRun((prev) =>
-          prev
-            ? {
-                ...prev,
-                states: { ...prev.states, [stage.id]: "error" },
-                errors: { ...prev.errors, [stage.id]: [e instanceof Error ? e.message : "请求失败"] },
-              }
-            : prev,
-        );
-      }
-      // This block just landed: re-read the stored snapshot so exactly
-      // this block re-renders fresh; everything else keeps its cache.
-      await queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      if (stage.id === "cloud-us" || stage.id === "cloud-ndx" || stage.id === "cloud-dow" || stage.id === "cloud-rut" || stage.id === "cloud-cn") {
-        await queryClient.invalidateQueries({ queryKey: ["cloud"] });
-      }
-      if (stage.id === "prices" || stage.id === "ai-hardware") {
-        await queryClient.invalidateQueries({ queryKey: ["chart"] });
-      }
-      if (stage.id === "chronicle") {
-        await queryClient.invalidateQueries({ queryKey: ["chronicle"] });
-      }
-    });
-    setRun((prev) => (prev ? { ...prev, current: null, running: false, finishedAt: new Date().toISOString() } : prev));
-    runRef.current = false;
-  };
-
-  const failedStages = REFRESH_STAGES.filter((s) => run?.states[s.id] === "error");
-  const partialStages = REFRESH_STAGES.filter((s) => run?.states[s.id] === "partial");
-  // D-Lock: skipped stages are terminal (the other run owns them) but
-  // never failures — they stay out of the retry set and the banner's
-  // failure count, and count toward progress so the bar reaches N/N.
-  const skippedStages = REFRESH_STAGES.filter((s) => run?.states[s.id] === "skipped");
-  // Retry covers every block that did not fully succeed — failed AND
-  // partially updated blocks alike.
-  const retryStages = REFRESH_STAGES.filter((s) => run?.states[s.id] === "error" || run?.states[s.id] === "partial");
-  const okStageCount = REFRESH_STAGES.filter((s) => run?.states[s.id] === "ok").length;
-  const doneCount = REFRESH_STAGES.filter(
-    (s) => run?.states[s.id] === "ok" || run?.states[s.id] === "partial" || run?.states[s.id] === "error" || run?.states[s.id] === "skipped",
-  ).length;
-
   const goMethod = (id: string) => {
     setView("methods");
     window.setTimeout(() => {
-      document.getElementById(`method-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const el = document.getElementById(`method-${id}`);
+      if (el instanceof HTMLDetailsElement) el.open = true;
+      el?.scrollIntoView({ behavior: "smooth", block: "start" });
     }, 60);
   };
+
+  // Keyboard: ←/→ cycle modules, 1–9 jump to the first nine.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      // A modal drawer (cloud stock detail) owns the keyboard while open;
+      // arrows must not switch modules behind it.
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const idx = NAV.findIndex((n) => n.id === view);
+      if (e.key === "ArrowRight") setView(NAV[(idx + 1) % NAV.length]!.id);
+      else if (e.key === "ArrowLeft") setView(NAV[(idx - 1 + NAV.length) % NAV.length]!.id);
+      else if (/^[1-9]$/.test(e.key)) setView(NAV[Number(e.key) - 1]!.id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [view]);
+
+  // v2.3 item 2: switching modules with data older than 10 min
+  // background-refetches so pages never mix snapshot vintages.
+  useEffect(() => {
+    if (dash.dataUpdatedAt > 0 && Date.now() - dash.dataUpdatedAt > 10 * 60_000 && !dash.isFetching) {
+      void dash.refetch();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
 
   // Module switch lands at the top of the new module. The page's real
   // scroller is the SDK's [data-generated-space-root] container (fixed,
@@ -5741,6 +6660,18 @@ export function App() {
     window.scrollTo({ top: 0 });
     const scroller = document.querySelector("[data-generated-space-root]");
     if (scroller) scroller.scrollTop = 0;
+  }, [view]);
+
+  // Keep the active module tab in view inside the horizontally
+  // scrolling nav (21 tabs overflow most widths; keyboard cycling
+  // used to move selection off-screen). Horizontal-only scrollTo so
+  // the page itself never jumps.
+  const navRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const nav = navRef.current;
+    const btn = nav?.querySelector<HTMLElement>(`[data-nav-id="${view}"]`);
+    if (!nav || !btn) return;
+    nav.scrollTo({ left: btn.offsetLeft - nav.clientWidth / 2 + btn.clientWidth / 2, behavior: "smooth" });
   }, [view]);
 
   const data = dash.data;
@@ -5757,16 +6688,16 @@ export function App() {
       : null;
   // 宏观页月频数据序列的缺位名单：哪条没拉到就在宏观页明确标注，不编数。
   const macroMissing: string[] = [];
-  if (data && !data.macroFred.some((f) => f.key === "cpiYoY")) macroMissing.push("CPI 同比（BLS 官方 API / FRED CPIAUCNS）");
-  if (data && !data.macroFred.some((f) => f.key === "unrate")) macroMissing.push("失业率（BLS 官方 API / FRED UNRATE）");
-  if (data && !data.macroFred.some((f) => f.key === "corePceYoY")) macroMissing.push("核心 PCE 同比（BEA 发布、FRED PCEPILFE 分发）");
-  const goldDerived = (data?.derived ?? []).filter((d) => ["goldSilverRatio", "goldUsCorr"].includes(d.key));
+  if (data && !data.macroFred.some((f) => f.key === "cpiYoY")) macroMissing.push("CPI 同比（美国劳工统计局）");
+  if (data && !data.macroFred.some((f) => f.key === "unrate")) macroMissing.push("失业率（美国劳工统计局）");
+  if (data && !data.macroFred.some((f) => f.key === "corePceYoY")) macroMissing.push("核心 PCE 同比（美国经济分析局）");
+  const goldDerived = (data?.derived ?? []).filter((d) => ["goldSilverRatio", "goldUsCorr", "goldRealCorr", "gdxGoldRatio"].includes(d.key));
   // 黄金页实际利率兜底：完整卡片只在序列落库且过新鲜度门槛时才由服务端
   // 生成；华尔街分块刷新失败时卡片可能缺位，此时金页用服务端直读的
   // 最后成功落库点（realRateLast）兜底，明示最后值与最后成功日期，
   // 而不是只剩一句缺位说明。卡片在但 wallst 上次刷新失败/部分失败时，
   // 同样标注上方卡片就是最后成功落库数据。
-  const goldAnchorCards = (data?.fred ?? []).filter((f) => ["realRate", "breakeven"].includes(f.key));
+  const goldAnchorCards = (data?.fred ?? []).filter((f) => ["realRate", "breakeven", "realRate5", "breakeven5"].includes(f.key));
   const goldRealCard = (data?.fred ?? []).find((f) => f.key === "realRate") ?? null;
   const goldRealLast = data?.realRateLast ?? null;
   // D-P2-5: same rule as stageTimeText — wallst's own staged row only,
@@ -5774,94 +6705,95 @@ export function App() {
   const wallstStage = data?.stages.find((s) => s.stage === "wallst") ?? null;
   const wallstFailed = wallstStage != null && wallstStage.status !== "ok";
   const wallstWhen = wallstStage
-    ? new Date(wallstStage.finishedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })
+    ? fmtBjTime(wallstStage.finishedAt)
     : "";
 
   const modules: { id: View; title: string; stat: string }[] = data
     ? [
         {
           id: "cloud",
-          title: "云图：全市场热力图",
-          stat: data.cloudCounts.us + data.cloudCounts.ndx + data.cloudCounts.dow + data.cloudCounts.rut + data.cloudCounts.cn ? `标普 ${data.cloudCounts.us} 只 · 纳指 ${data.cloudCounts.ndx} 只 · 道指 ${data.cloudCounts.dow} 只 · 罗素前200 ${data.cloudCounts.rut} 只 · 沪深300 ${data.cloudCounts.cn} 只` : "刷新后出现",
+          title: "云图",
+          stat: ([["标普", data.cloudCounts.us], ["纳指", data.cloudCounts.ndx], ["道指", data.cloudCounts.dow], ["罗素前200", data.cloudCounts.rut], ["沪深300", data.cloudCounts.cn]] as [string, number][]).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n} 只`).join(" · ") || "未接入",
         },
         {
           id: "chronicle",
-          title: "美股编年史：百年标普的骨架",
+          title: "美股编年史",
           stat: "五卷 · 数据 CC BY 4.0（historyofmarket.com）",
         },
         {
           id: "bonds",
-          title: "债券：利率债 · 信用债 · 资金面",
-          stat: data.yields ? `10 年国债 ${fmt(data.yields.cn[2]?.yieldPct ?? 0, 2)}% · ${data.yields.date}` : "暂无数据",
+          title: "债券",
+          stat: (() => { const t = data.yields?.cn.find((x) => x.key === "cn10y"); return t ? `${t.tenor}国债 ${fmt(t.yieldPct, 2)}% · ${data.yields!.date}` : "未接入"; })(),
         },
         {
           id: "us",
           title: "美股大盘",
-          stat: data.marginUs ? `保证金负债 ${fmt(data.marginUs.debtM / 1e6, 3)} 万亿美元（${data.marginUs.month}）` : byAsset("us").length ? `${byAsset("us").length + byAsset("uswatch").length} 个标的` : "暂无数据",
+          stat: data.marginUs ? `保证金负债 ${fmt(data.marginUs.debtM / 1e6, 3)} 万亿美元（${data.marginUs.month}）` : byAsset("us").length ? `${byAsset("us").length + byAsset("uswatch").length} 个标的` : "未接入",
         },
         {
           id: "ussec",
           title: "美股板块轮动",
-          stat: byAsset("ussec").length ? `${byAsset("ussec").length} 个板块` : "暂无数据",
+          stat: (() => { const r = [...byAsset("ussec")].filter((i) => i.changePct != null).sort((a, b) => (b.changePct ?? 0) - (a.changePct ?? 0))[0]; return r ? `领涨 ${r.name} ${signed(r.changePct ?? 0, 2)}%` : "未接入"; })(),
+        },
+        {
+          id: "secval",
+          title: "板块估值",
+          stat: data.sectorValuation?.sectors?.length ? `${data.sectorValuation.sectors.length} 个板块前瞻 PE` : "未接入",
         },
         {
           id: "usdiv",
           title: "美股红利 ETF",
-          stat: byAsset("usdiv").length ? `${byAsset("usdiv").length} 只红利 ETF` : "暂无数据",
+          stat: byAsset("usdiv").length ? `${byAsset("usdiv").length} 只红利 ETF` : "未接入",
         },
         {
           id: "cn",
           title: "A股大盘",
-          stat: data.marginCn ? `融资余额 ${fmt(data.marginCn.totalYi, 0)} 亿元（${data.marginCn.date}）` : byAsset("cn").length ? `${byAsset("cn").length} 个标的` : "暂无数据",
+          stat: data.marginCn ? `融资余额 ${fmt(data.marginCn.totalYi, 0)} 亿元（${data.marginCn.date}）` : byAsset("cn").length ? `${byAsset("cn").length} 个标的` : "未接入",
         },
         {
           id: "cnsec",
           title: "A股板块轮动",
-          stat: byAsset("cnsec").length ? `${byAsset("cnsec").length} 个板块` : "暂无数据",
+          stat: (() => { const r = [...byAsset("cnsec")].filter((i) => i.changePct != null).sort((a, b) => (b.changePct ?? 0) - (a.changePct ?? 0))[0]; return r ? `领涨 ${r.name} ${signed(r.changePct ?? 0, 2)}%` : "未接入"; })(),
         },
         {
           id: "hk",
           title: "港股与恒生科技",
-          stat: byAsset("hk").length ? `${byAsset("hk").length} 个标的` : "暂无数据",
+          stat: (() => { const i = byAsset("hk")[0]; return i ? `${i.name} ${fmt(i.price, i.decimals)}（${i.date}）` : "未接入"; })(),
         },
         {
           id: "gold",
           title: "黄金与贵金属",
-          stat: byAsset("gold").length ? `${byAsset("gold").length} 个标的` : "暂无数据",
+          stat: (() => { const i = byAsset("gold")[0]; return i ? `${i.name} ${fmt(i.price, i.decimals)}${i.unit}（${i.date}）` : "未接入"; })(),
         },
         {
           id: "macro",
           title: "宏观环境",
-          stat: byAsset("macro").length ? `${byAsset("macro").length} 个标的` : "暂无数据",
+          stat: (() => { const i = data.instruments.find((x) => x.key === "vix"); return i ? `VIX ${fmt(i.price, 1)}（${i.date}）` : byAsset("macro").length ? `${byAsset("macro").length} 个标的` : "未接入"; })(),
         },
         {
           id: "wallst",
-          title: "华尔街深钻",
-          stat: data.fred.length ? `${data.fred.length} 个宏观指标` : "暂无数据",
+          title: "华尔街",
+          stat: data.fred.length ? `${data.fred.length} 个宏观指标` : "未接入",
         },
         {
           id: "portfolio",
           title: "组合视角",
-          stat: data.portfolio.sims.length ? `${data.portfolio.sims.length} 个模拟组合` : "暂无数据",
+          stat: data.portfolio.sims.length ? `${data.portfolio.sims.length} 个模拟组合` : "未接入",
         },
         {
           id: "calendar",
           title: "大事日历",
-          stat: data.calendar.events.filter((e) => !e.past).length ? `未来 ${data.calendar.events.filter((e) => !e.past).length} 个事件` : "暂无数据",
+          stat: data.calendar.events.filter((e) => !e.past).length ? `未来 ${data.calendar.events.filter((e) => !e.past).length} 个事件` : "未接入",
         },
         {
           id: "history",
-          title: "历史回撤 · 以史为镜",
-          stat: data.drawdowns.length ? `${data.drawdowns.length} 个标的回撤史` : "暂无数据",
+          title: "历史回撤",
+          stat: data.drawdowns.length ? `${data.drawdowns.length} 个标的回撤史` : "未接入",
         },
         {
           id: "signals",
           title: "决策信号",
-          stat: data.signals.length
-            ? data.signals.some((s) => s.missing)
-              ? `${data.signals.filter((s) => !s.missing).length} 条信号 · ${data.signals.filter((s) => s.missing).length} 条数据未到`
-              : `${data.signals.length} 条信号`
-            : "暂无数据",
+          stat: data.signals.length ? signalCountText(data.signals) : "未接入",
         },
         {
           id: "bottomtop",
@@ -5869,7 +6801,7 @@ export function App() {
           stat:
             data.bottomTop?.composite != null
               ? `综合指数 ${data.bottomTop.composite > 0 ? "+" : ""}${data.bottomTop.composite} · ${data.bottomTop.zone === "bottom" ? "抄底区" : data.bottomTop.zone === "top" ? "逃顶区" : "中性"}`
-              : "暂无数据",
+              : "未接入",
         },
         {
           id: "aihw",
@@ -5878,12 +6810,12 @@ export function App() {
             const d5 = data.aiHardware?.spots?.find((s) => s.key === "dram_ddr5_16g");
             return d5?.value != null
               ? `DDR5 16Gb 现货 $${fmt(d5.value, 2)}（${d5.reportedDate || d5.date}）`
-              : `现货积累中 ${d5?.points ?? 0}/8`;
+              : `现货样本积累中 ${d5?.points ?? 0}/8`;
           })(),
         },
         {
           id: "methods",
-          title: "方法库 · 白话讲解",
+          title: "方法库",
           stat: `${METHODS.length} 篇讲解`,
         },
       ]
@@ -5895,70 +6827,46 @@ export function App() {
     <div className="min-h-screen bg-[var(--bg)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
 
-      <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)]/95 pt-safe backdrop-blur">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-2.5">
-          <div className="min-w-0">
-            <div className="truncate font-serif-sc text-base font-bold text-[var(--text)]">市场数据总览</div>
-            <div className="truncate text-xs text-[var(--dim)]">
+      <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)]/85 shadow-[0_1px_0_rgb(0_0_0/0.3)] pt-safe backdrop-blur-md">
+        <div className="mx-auto flex max-w-[1560px] items-center gap-2 px-3 pt-2 sm:px-5">
+          <div className="flex min-w-0 items-baseline gap-2.5">
+            <span aria-hidden className="hidden h-4 w-1 shrink-0 translate-y-0.5 bg-[var(--accent)] sm:block" />
+            <span className="truncate text-[15px] font-bold tracking-tight text-[var(--text)]">市场数据终端</span>
+            <span className="hidden shrink-0 items-center gap-1.5 text-xs text-[var(--dim)] md:inline-flex">
+              <span aria-hidden className={`h-1.5 w-1.5 rounded-full ${data?.updatedAt ? "bg-[var(--down)]" : "bg-[var(--gold)]"}`} />
               {data?.updatedAt
-                ? `数据更新于 ${new Date(data.updatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}`
-                : "尚未拉取数据"}
-            </div>
-          </div>
-          {/* Desktop keeps the wide 刷新数据 button here; on phones the
-              refresh action moves into the controls row below as a
-              compact 刷新 button (NAV-2). */}
-          <button
-            type="button"
-            onClick={() => void startRefresh()}
-            disabled={run?.running ?? false}
-            className="hidden shrink-0 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white disabled:opacity-50 sm:block"
-          >
-            {run?.running ? `刷新中 ${doneCount}/${REFRESH_STAGES.length}` : "刷新数据"}
-          </button>
-        </div>
-        {/* NAV-1 (2026-11-19): on phones the 18 module pills wrapped into
-            four rows and pushed the content down, so below sm the nav is a
-            single-row dropdown instead — the current module shows in the
-            box (accent fill + bold, same selected-state language as the
-            chips) and all 18 modules are one tap away in the native
-            picker. From sm up the original single-row scrollable chip
-            strip is kept unchanged. */}
-        {/* NAV-2 (2026-11-19): on phones all three top controls share ONE
-            row — module dropdown (flex-1), 统计窗口 dropdown (same
-            windowDays state as the desktop pills, so charts/percentiles
-            recompute identically), and a compact 刷新 button. The window
-            dropdown only appears on views that have a statistics window
-            (same WINDOWLESS_VIEWS rule as the desktop pill group). The
-            window rule note no longer takes its own row on phones: it
-            lives in the window select's title tooltip here, and stays
-            visible next to the desktop pills. */}
-        <div className="mx-auto flex max-w-5xl items-center gap-2 px-4 pb-3 sm:hidden">
-          <div className="relative min-w-0 flex-1">
-            <select
-              aria-label="模块导航"
-              value={view}
-              onChange={(e) => setView(e.target.value as View)}
-              className="w-full appearance-none rounded-full bg-[var(--accent)] py-2.5 pl-4 pr-10 text-sm font-bold text-white shadow-[var(--shadow-card)]"
-            >
-              {NAV.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {n.label}
-                </option>
-              ))}
-            </select>
-            <span aria-hidden="true" className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-xs text-white">
-              ▾
+                ? `数据截点 ${fmtBjTime(data.updatedAt)}（北京时间）`
+                : "暂无数据"}
             </span>
           </div>
+          <div className="ml-auto hidden shrink-0 items-center gap-2 sm:flex">
+            {WINDOWLESS_VIEWS.includes(view) ? null : (
+              <div className="flex items-center gap-0.5 rounded-md border border-[var(--border)] bg-[var(--surface)] p-0.5" role="group" aria-label="统计窗口">
+                {WINDOWS.map((w) => (
+                  <button
+                    key={w.days}
+                    type="button"
+                    onClick={() => setWindowDays(w.days)}
+                    aria-pressed={windowDays === w.days}
+                    className={`rounded px-2 py-1 text-xs ${windowDays === w.days ? "bg-[var(--accent)] font-medium text-white" : "text-[var(--dim)] hover:text-[var(--text)]"}`}
+                  >
+                    {w.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <span className="hidden shrink-0 rounded-full border border-[var(--border)] px-2 py-0.5 text-xs text-[var(--dim)] lg:inline" aria-hidden>← / → 切换模块 · 1–9 直达</span>
+          </div>
+        </div>
+        <div className="mx-auto flex max-w-[1560px] items-center gap-2 px-3 pb-2 pt-2 sm:hidden">
+          <span className="min-w-0 flex-1 truncate text-xs text-[var(--dim)]">页签左右滑动切换模块</span>
           {WINDOWLESS_VIEWS.includes(view) ? null : (
             <div className="relative shrink-0">
               <select
-                aria-label="统计窗口（图表与历史百分位共用）"
-                title="切换后本页图表与百分位按同一窗口重算；决策信号与历史回撤固定用全历史。"
+                aria-label="统计窗口"
                 value={windowDays}
                 onChange={(e) => setWindowDays(Number(e.target.value))}
-                className="appearance-none rounded-full bg-[var(--chip-bg)] py-2.5 pl-3 pr-8 text-sm font-medium text-[var(--chip-text)] shadow-[var(--shadow-card)]"
+                className="appearance-none rounded-md border border-[var(--border)] bg-[var(--surface)] py-2 pl-3 pr-8 text-sm text-[var(--text)]"
               >
                 {WINDOWS.map((w) => (
                   <option key={w.days} value={w.days}>
@@ -5966,31 +6874,29 @@ export function App() {
                   </option>
                 ))}
               </select>
-              <span aria-hidden="true" className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-[var(--chip-text)]">
+              <span aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-[var(--dim)]">
                 ▾
               </span>
             </div>
           )}
-          <button
-            type="button"
-            onClick={() => void startRefresh()}
-            disabled={run?.running ?? false}
-            className="shrink-0 rounded-full bg-[var(--accent)] px-3.5 py-2.5 text-sm font-medium text-white shadow-[var(--shadow-card)] disabled:opacity-50"
-          >
-            {run?.running ? `刷新中 ${doneCount}/${REFRESH_STAGES.length}` : "刷新"}
-          </button>
+          <span className="shrink-0 text-xs text-[var(--dim)]">
+            {data?.updatedAt
+              ? fmtBjTime(data.updatedAt)
+              : "暂无数据"}
+          </span>
         </div>
-        <nav aria-label="模块导航" className="no-scrollbar mx-auto hidden max-w-5xl gap-1 overflow-x-auto px-4 pb-2 sm:flex">
+        <nav ref={navRef} aria-label="模块导航" className="no-scrollbar nav-fade mx-auto flex max-w-[1560px] gap-0.5 overflow-x-auto px-3 sm:px-5">
           {NAV.map((n) => (
             <button
               key={n.id}
               type="button"
               onClick={() => setView(n.id)}
+              data-nav-id={n.id}
               aria-current={view === n.id ? "page" : undefined}
-              className={`shrink-0 rounded-full px-3 py-1.5 text-xs ${
+              className={`my-1 shrink-0 px-3 py-1.5 text-[14px] ${["bonds", "us", "cn", "gold", "signals", "methods"].includes(n.id) ? "ml-2 border-l border-l-[var(--border)] pl-3.5" : ""} ${
                 view === n.id
-                  ? "bg-[var(--accent)] font-medium text-white"
-                  : "bg-[var(--chip-bg)] text-[var(--chip-text)]"
+                  ? "rounded-full border-transparent bg-[var(--accent)] font-semibold text-white"
+                  : "rounded-full border-transparent text-[var(--dim)] hover:bg-[var(--surface)] hover:text-[var(--text)]"
               }`}
             >
               {n.label}
@@ -5999,353 +6905,244 @@ export function App() {
         </nav>
       </header>
 
-      <main className="mx-auto max-w-5xl px-4 pb-10 pt-4">
-        {/* Desktop pill group below; phones use the 统计窗口 dropdown in
-            the header controls row instead (NAV-2) — same windowDays state. */}
-        {WINDOWLESS_VIEWS.includes(view) ? null : (
-          <div className="mb-4 hidden flex-wrap items-center gap-1.5 sm:flex" role="group" aria-label="统计窗口（图表与历史百分位共用）">
-            <span className="text-xs font-medium text-[var(--dim)]">统计窗口（图表与百分位同窗口）：</span>
-            {WINDOWS.map((w) => (
-              <button
-                key={w.days}
-                type="button"
-                onClick={() => setWindowDays(w.days)}
-                aria-pressed={windowDays === w.days}
-                className={`rounded-full px-3 py-1.5 text-xs font-medium ${windowDays === w.days ? "bg-[var(--accent)] text-white" : "bg-[var(--chip-bg)] text-[var(--chip-text)]"}`}
-              >
-                {w.label}
-              </button>
-            ))}
-            <span className="text-[11px] text-[var(--dim)]">切换后本页图表与百分位按同一窗口重算；决策信号与历史回撤固定用全历史。</span>
-          </div>
-        )}
-        {run ? (
-          <div className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3" role="status" aria-label="刷新进度">
-            {/* M-P2-2: on phones the panel actions go full-width on their
-                own rows (w-full, back to auto from sm up) and the rebuild
-                confirm group wraps, so no button is squeezed or clipped
-                at 375–390px. */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="min-w-0 text-sm font-medium text-[var(--text)]">
-                {run.running
-                  ? `正在分块刷新（${doneCount}/${REFRESH_STAGES.length}）：${REFRESH_STAGES.find((s) => s.id === run.current)?.label ?? "…"}`
-                  : failedStages.length > 0 || partialStages.length > 0 || skippedStages.length > 0
-                    ? `刷新完成：${okStageCount} 块成功${partialStages.length > 0 ? `，${partialStages.length} 块部分更新` : ""}${failedStages.length > 0 ? `，${failedStages.length} 块失败（旧数据已保留）` : ""}${skippedStages.length > 0 ? `，${skippedStages.length} 块跳过（已有刷新在进行）` : ""}`
-                    : "刷新完成：全部模块已更新"}
-              </span>
-              {!run.running && retryStages.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => void startRefresh(retryStages.map((s) => s.id))}
-                  className="w-full rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--text)] sm:w-auto"
-                >
-                  只重试未完全成功的 {retryStages.length} 块
-                </button>
-              ) : null}
-              {!run.running ? (
-                <button
-                  type="button"
-                  aria-label="关闭刷新结果面板"
-                  onClick={() => {
-                    setConfirmRebuild(false);
-                    setRun(null);
-                  }}
-                  className="w-full shrink-0 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium text-[var(--text)] sm:w-auto"
-                >
-                  关闭 ✕
-                </button>
-              ) : null}
-              {!run.running ? (
-                confirmRebuild ? (
-                  <span className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmRebuild(false);
-                        void startRefresh(undefined, true);
-                      }}
-                      className="min-w-0 flex-1 rounded-lg bg-[var(--up)] px-3 py-1.5 text-xs font-medium text-white sm:flex-none"
-                    >
-                      确认全量重建（慢，只拉尾巴之外的全部历史）
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmRebuild(false)}
-                      className="shrink-0 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)]"
-                    >
-                      取消
-                    </button>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmRebuild(true)}
-                    className="w-full rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--dim)] sm:w-auto"
-                  >
-                    全量重建历史库
-                  </button>
-                )
-              ) : null}
-            </div>
-            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--border)]/60" aria-hidden>
-              <div
-                className="h-full rounded-full bg-[var(--accent)] transition-all duration-500"
-                style={{ width: `${(doneCount / REFRESH_STAGES.length) * 100}%` }}
-              />
-            </div>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {REFRESH_STAGES.map((s) => {
-                const st = run.states[s.id] ?? "pending";
-                return (
-                  <span
-                    key={s.id}
-                    className={`max-w-full rounded-full px-2 py-1 text-[11px] ${
-                      st === "ok"
-                        ? "bg-[var(--down)]/15 text-[var(--down)]"
-                        : st === "partial"
-                          ? "bg-[var(--gold)]/15 font-medium text-[var(--gold)]"
-                          : st === "error"
-                            ? "bg-[var(--up)]/15 text-[var(--up)]"
-                            : st === "running"
-                              ? "bg-[var(--accent)]/15 font-medium text-[var(--accent)]"
-                              : "bg-[var(--border)]/50 text-[var(--dim)]"
-                    }`}
-                  >
-                    {s.label}
-                    {st === "ok" ? " ✓" : st === "partial" ? " · 部分" : st === "error" ? " ✗" : st === "running" ? " · 拉取中" : st === "skipped" ? " · 已跳过" : ""}
-                  </span>
-                );
-              })}
-            </div>
-            {!run.running && REFRESH_STAGES.some((s) => run.summaries[s.id]) ? (
-              <div className="mt-2 space-y-1 text-[11px] leading-relaxed text-[var(--dim)] [overflow-wrap:anywhere]">
-                {REFRESH_STAGES.filter((s) => run.summaries[s.id]).map((s) => (
-                  <p key={s.id}>
-                    {s.label}：{run.summaries[s.id]}
-                  </p>
-                ))}
-              </div>
-            ) : null}
-            {failedStages.length > 0 ? (
-              <div className="mt-2 space-y-1 text-[11px] leading-relaxed text-[var(--up)] [overflow-wrap:anywhere]">
-                {failedStages.map((s) => (
-                  <p key={s.id}>
-                    {s.label}：{(run.errors[s.id] ?? []).join("；") || "拉取失败"}（该块继续显示上次的数据）
-                  </p>
-                ))}
-              </div>
-            ) : null}
-            {!run.running && partialStages.length > 0 ? (
-              <div className="mt-2 space-y-1 text-[11px] leading-relaxed text-[var(--dim)] [overflow-wrap:anywhere]">
-                {partialStages.map((s) => (
-                  <p key={s.id}>
-                    {s.label}（部分更新）：{(run.errors[s.id] ?? []).join("；")}
-                  </p>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-
+      <main key={view} className="fade-in mx-auto max-w-[1560px] px-3 pb-10 pt-3 sm:px-5">
         {dash.isPending ? (
-          <p className="py-16 text-center text-sm text-[var(--dim)]">正在读取管控台数据…</p>
+          <div className="card-grid cg24 animate-pulse" role="status" aria-label="数据加载中">
+            {Array.from({ length: 8 }).map((_, i) => (
+              <div key={i} className="h-[190px] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3">
+                <div className="h-3 w-1/3 rounded bg-[var(--surface-2)]" />
+                <div className="mt-3 h-6 w-2/3 rounded bg-[var(--surface-2)]" />
+                <div className="mt-3 h-3 w-1/2 rounded bg-[var(--surface-2)]" />
+              </div>
+            ))}
+          </div>
         ) : dash.isError ? (
-          <p className="py-16 text-center text-sm text-[var(--up)]">数据读取失败，请刷新页面重试。</p>
+          <div className="mx-auto max-w-md rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6 text-center" role="alert">
+            <p className="text-base font-semibold text-[var(--text)]">数据读取失败</p>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">没能从服务端读到已入库的快照。检查网络或服务状态后重试；已缓存的旧数据不会被覆盖。</p>
+            <button type="button" onClick={() => void dash.refetch()} className="mt-4 min-h-[40px] rounded-md bg-[var(--accent)] px-5 text-sm font-semibold text-white">重新读取</button>
+          </div>
         ) : !data || !data.hasData ? (
-          <div className="py-16 text-center">
-            <h2 className="font-serif-sc text-xl font-bold text-[var(--text)]">管控台还没有数据</h2>
-            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">
-              点击下方按钮，程序会直接从 Yahoo Finance、东方财富和中国外汇交易中心（ChinaMoney）拉取近 10–20 年的历史行情、中美国债收益率与银行间资金利率，
-              并算出每个指标的历史百分位。全程是程序抓取与计算，不经过 AI。
-            </p>
-            <button
-              type="button"
-              onClick={() => void startRefresh()}
-              disabled={run?.running ?? false}
-              className="mt-5 rounded-lg bg-[var(--accent)] px-6 py-2.5 text-sm font-medium text-white disabled:opacity-50"
-            >
-              {run?.running ? `正在分块拉取（${doneCount}/${REFRESH_STAGES.length}）…` : "拉取第一批数据"}
-            </button>
+          <div className="mx-auto max-w-md rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-6 text-center">
+            <p className="text-base font-semibold text-[var(--text)]">暂无数据</p>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">数据库里还没有入库快照。数据由服务端定时增量更新，首次入库完成后这里会自动显示。</p>
           </div>
         ) : (
           <>
             {view === "overview" ? (
               <>
-                <section aria-label="五大资产快照">
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-                    {data.hero.map((h, hi) => (
-                      <div key={h.key} className={`${hi === data.hero.length - 1 && data.hero.length % 2 === 1 ? "col-span-2 " : ""}rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 sm:col-span-1`}>
-                        <div className="truncate text-xs text-[var(--dim)]">{h.name}</div>
-                        <div className="mt-1 font-serif-sc text-xl font-bold leading-none tracking-tight text-[var(--text)]">
+                <DecisionStrip data={data} setView={setView} />
+                <section aria-label="六大资产快照">
+                  <div className="card-grid cg-base2 cg236">
+                    {data.hero.map((h) => (
+                      <div key={h.key} className="hover-lift rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+                        <div className="truncate text-xs text-[var(--dim)]">{h.name}{["csi300", "hstech3033"].includes(h.key) ? " · ETF 代理" : ""}</div>
+                        <div className="mt-1 text-[26px] font-bold leading-none tracking-tight tabular-nums text-[var(--text)]">
                           {fmt(h.value, h.decimals)}
                           <span className="ml-0.5 text-xs font-normal text-[var(--dim)]">{h.unit}</span>
                         </div>
                         <div className="mt-1.5 text-xs">
                           {h.key === "cn10y" ? (
                             <span className={h.changePct != null ? moveColor(h.changePct) : ""}>
-                              {h.changePct != null ? `${signed(h.changePct, 1)} bp` : ""} · {h.date}
+                              {h.changePct != null ? `${arrow(h.changePct)}${signed(h.changePct, 1)} bp · ` : ""}最新交易日 {h.date} <StaleBadge date={h.date} />
                             </span>
                           ) : (
                             <span className={h.changePct != null ? moveColor(h.changePct) : "text-[var(--dim)]"}>
-                              {h.changePct != null ? `${signed(h.changePct, 2)}%` : "—"}{" "}
-                              <span className="text-[var(--dim)]">· {h.date}</span>
+                              {h.changePct != null ? `${arrow(h.changePct)}${signed(h.changePct, 2)}%` : "—"}{" "}
+                              <span className="text-[var(--dim)]">· 最新交易日 {h.date}</span> <StaleBadge date={h.date} />
                             </span>
                           )}
                         </div>
                         {h.partial ? (
                           <div className="mt-1">
-                            <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-[11px] font-medium leading-tight text-[var(--gold)]">
+                            <span className="inline-block rounded-full bg-[var(--gold)]/15 px-2 py-0.5 text-xs font-medium leading-tight text-[var(--gold)]">
                               盘中快照，未收盘
                             </span>
                           </div>
                         ) : null}
                         {h.percentile != null ? (
-                          <div className="mt-2">
-                            <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--dim)]">
-                              <span>{h.invert ? "历史百分位" : "价格历史位置"} {h.percentile}</span>
+                          <div className="mt-auto pt-2">
+                            <div className="mb-1 flex items-center justify-between text-xs text-[var(--dim)]">
+                              <span>{h.invert ? "历史百分位" : "价格历史百分位"} {pctile(h.percentile)}</span>
                               <LabelChip label={h.label} invert={h.invert} />
                             </div>
                             <PctBar percentile={h.percentile} height="h-1.5" invert={h.invert} />
-                            <div className="mt-1 text-[11px] leading-snug text-[var(--dim)]">
-                              {h.count != null ? `${winOpt.label} · 样本 ${h.count} 个交易日` : "样本天数暂无"}
+                            <div className="mt-1 text-xs leading-snug text-[var(--dim)]">
+                              {h.count != null ? `${winOpt.label} · 样本 ${h.count} 个数据点` : "样本点数暂无"}
                             </div>
                           </div>
                         ) : (
-                          <div className="mt-2 text-[11px] leading-snug text-[var(--dim)]">样本天数暂无</div>
+                          <div className="mt-2 text-xs leading-snug text-[var(--dim)]">样本天数暂无</div>
                         )}
                       </div>
                     ))}
+                    {[
+                      ["cn10y", "中国 10 年国债收益率"],
+                      ["spx", "标普 500"],
+                      ["csi300", "沪深 300"],
+                      ["hstech3033", "恒生科技"],
+                      ["gold", "黄金"],
+                      ["vix", "VIX 恐慌指数"],
+                    ]
+                      .filter(([k]) => !data.hero.some((h) => h.key === k))
+                      .map(([k, name]) => (
+                        <div key={k} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+                          <div className="truncate text-xs text-[var(--dim)]">{name}</div>
+                          <div className="mt-1 text-[26px] font-bold leading-none text-[var(--dim)]">数据未到</div>
+                          <div className="mt-1.5 text-xs leading-relaxed text-[var(--dim)]">
+                            该序列本次未入库（源未返回或样本不足），不估算；下一次定时刷新成功后自动补上。
+                          </div>
+                        </div>
+                      ))}
                   </div>
                   {data.refreshStatus !== "ok" && data.refreshDetail ? (
-                    <details className="mt-1 text-xs text-[var(--up)]">
-                      <summary className="cursor-pointer py-1">
-                        上次刷新有 {data.refreshDetail.split("；").length} 项未成功：
-                        {[...new Set(data.refreshDetail.split("；").map((seg) => seg.split(/[:：]/)[0]?.trim() ?? seg))].join("、")}
-                        （点开看逐条原因）
-                      </summary>
-                      <p className="mt-1 leading-relaxed">{data.refreshDetail}</p>
-                    </details>
+                    <RefreshNotice detail={data.refreshDetail} lastSuccess={data.updatedAt ? fmtBjTime(data.updatedAt) : undefined} />
                   ) : null}
                 </section>
 
-                {data.marginCn || data.marginUs ? (
-                  <section aria-label="杠杆温度" className="mt-6">
-                    <h2 className="font-serif-sc text-xl font-black text-[var(--text)]">杠杆温度</h2>
-                    <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                {data.marginCn || data.marginUs || data.fearGreed ? (
+                  <section aria-label="杠杆与情绪" className="mt-4">
+                    <h2 className="text-[16px] font-semibold tracking-tight text-[var(--text)]">杠杆与情绪</h2>
+                    <p className="mt-1 text-sm leading-snug text-[var(--dim)]">
+                      {[
+                        data.marginCn?.statsFull ? `A股融资余额处近 5 年百分位 ${pctile(data.marginCn.statsFull.percentile)}（${data.marginCn.statsFull.label}）` : null,
+                        data.marginUs ? `美股保证金负债${data.marginUs.yoyPct != null ? `同比 ${data.marginUs.yoyPct >= 0 ? "+" : ""}${data.marginUs.yoyPct.toFixed(1)}%` : ""}（${data.marginUs.month}，月度滞后）` : null,
+                        data.fearGreed ? `CNN 情绪 ${data.fearGreed.score.toFixed(1)} 分属${fgBand(data.fearGreed.score).label}区` : null,
+                      ].filter(Boolean).join("；")}
+                      ——三者窗口不同（近 5 年 / 月度 / 近 1 年），百分位不可直接横比。
+                    </p>
+                    <div className="mt-2 card-grid cg-md3">
                       {data.marginCn ? (
-                        <button type="button" onClick={() => setView("cn")} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
-                          <div className="flex items-baseline justify-between gap-2">
-                            <span className="truncate text-xs text-[var(--dim)]">融资余额（沪 + 深）· A股杠杆存量</span>
-                            <span className="shrink-0 text-xs text-[var(--dim)]">{data.marginCn.date}</span>
+                        <button type="button" onClick={() => setView("cn")} className="hover-lift flex h-full flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
+                          <div className="flex h-5 items-baseline justify-between gap-2 overflow-hidden">
+                            <span className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--text)]">融资余额（沪 + 深）</span>
+                            <span className="flex shrink-0 items-center gap-1.5 text-xs tabular-nums text-[var(--dim)]">{data.marginCn.date}<StaleBadge date={data.marginCn.date} /></span>
                           </div>
-                          <div className="mt-1 font-serif-sc text-xl font-bold leading-none tracking-tight text-[var(--text)]">
-                            {fmt(data.marginCn.totalYi, 0)}
-                            <span className="ml-0.5 text-xs font-normal text-[var(--dim)]">亿元</span>
-                          </div>
-                          <div className="mt-1.5 text-xs">
-                            <span className={moveColor(data.marginCn.netYi)}>
-                              当日净买入 {data.marginCn.netYi >= 0 ? "+" : ""}
-                              {fmt(data.marginCn.netYi, 1)} 亿元
+                          <div className="mt-1 flex h-[30px] items-baseline gap-2 overflow-hidden whitespace-nowrap">
+                            <span className="text-[26px] font-bold leading-none tracking-tight tabular-nums text-[var(--text)]">
+                              {fmt(data.marginCn.totalYi, 0)}
+                              <span className="ml-0.5 text-xs font-normal text-[var(--dim)]">亿元</span>
                             </span>
-                            <span className="text-[var(--dim)]"> · 距高点 {data.marginCn.distHighPct.toFixed(1)}%</span>
+                            {data.marginCn.statsFull ? <LabelChip label={data.marginCn.statsFull.label} invert={data.marginCn.statsFull.invert} big /> : null}
+                          </div>
+                          <div className="mt-2 grid grid-cols-2 gap-2">
+                            <SubMetric label="最新交易日净买入" value={`${data.marginCn.netYi >= 0 ? "+" : ""}${fmt(data.marginCn.netYi, 1)} 亿元`} cls={moveColor(data.marginCn.netYi)} />
+                            <SubMetric label="距历史高点" value={`${data.marginCn.distHighPct.toFixed(1)}%`} />
+                            <SubMetric label="5 日变化" value={data.marginCn.chg5Pct != null ? `${data.marginCn.chg5Pct >= 0 ? "+" : ""}${data.marginCn.chg5Pct.toFixed(2)}%` : "—"} cls={data.marginCn.chg5Pct != null ? moveColor(data.marginCn.chg5Pct) : "text-[var(--dim)]"} />
+                            <SubMetric label="20 日变化" value={data.marginCn.chg20Pct != null ? `${data.marginCn.chg20Pct >= 0 ? "+" : ""}${data.marginCn.chg20Pct.toFixed(2)}%` : "—"} cls={data.marginCn.chg20Pct != null ? moveColor(data.marginCn.chg20Pct) : "text-[var(--dim)]"} />
+                          </div>
+                          <div aria-hidden className="mt-2 h-12" />
+                          <div className="mt-1">
+                            <Sparkline values={data.marginCn.chart.slice(-250).map((pt) => pt.v)} />
+                            <div className="h-4 truncate text-xs leading-4 text-[var(--dim)]">近 1 年走势 · {Math.min(250, data.marginCn.chart.length)} 个交易日</div>
                           </div>
                           {data.marginCn.statsFull ? (
-                            <div className="mt-2">
-                              <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--dim)]">
-                                <span>近 5 年百分位 {data.marginCn.statsFull.percentile}</span>
-                                <LabelChip label={data.marginCn.statsFull.label} invert={data.marginCn.statsFull.invert} />
+                            <div className="mt-auto pt-2">
+                              <div className="mb-1 flex items-center justify-between text-xs text-[var(--dim)]">
+                                <span>近 5 年历史百分位 {pctile(data.marginCn.statsFull.percentile)}</span>
+                                <span>样本 {data.marginCn.statsFull.count} 个交易日</span>
                               </div>
                               <PctBar percentile={data.marginCn.statsFull.percentile} height="h-1.5" invert={data.marginCn.statsFull.invert} />
-                              <div className="mt-1 text-[11px] leading-snug text-[var(--dim)]">样本 {data.marginCn.statsFull.count} 个交易日 · 点开看沪深拆分、净买入与融券 →</div>
+                              <div className="mt-1 text-xs leading-snug text-[var(--dim)]">近 5 年窗口，与 FINRA 月度、CNN 近 1 年百分位不可直接比较</div>
                             </div>
                           ) : null}
                         </button>
-                      ) : null}
+                      ) : (
+                        <div className="flex h-full flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3 text-sm text-[var(--dim)]">融资余额（沪 + 深）：数据未到</div>
+                      )}
                       {data.marginUs ? (
-                        <button type="button" onClick={() => setView("us")} className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
-                          <div className="flex items-baseline justify-between gap-2">
-                            <span className="truncate text-xs text-[var(--dim)]">保证金负债（FINRA）· 美股杠杆存量</span>
-                            <span className="shrink-0 text-xs text-[var(--dim)]">{data.marginUs.month} · 月度</span>
+                        <button type="button" onClick={() => setView("us")} className="hover-lift flex h-full flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
+                          <div className="flex h-5 items-baseline justify-between gap-2 overflow-hidden">
+                            <span className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--text)]">保证金负债（FINRA）</span>
+                            <span className="flex shrink-0 items-center gap-1.5 text-xs tabular-nums text-[var(--dim)]">{data.marginUs.month} · 月度<StaleBadge date={`${data.marginUs.month}-01`} threshold={40} /></span>
                           </div>
-                          <div className="mt-1 font-serif-sc text-xl font-bold leading-none tracking-tight text-[var(--text)]">
-                            {fmt(data.marginUs.debtM / 1e6, 3)}
-                            <span className="ml-0.5 text-xs font-normal text-[var(--dim)]">万亿美元</span>
+                          <div className="mt-1 flex h-[30px] items-baseline gap-2 overflow-hidden whitespace-nowrap">
+                            <span className="text-[26px] font-bold leading-none tracking-tight tabular-nums text-[var(--text)]">
+                              {fmt(data.marginUs.debtM / 1e6, 3)}
+                              <span className="ml-0.5 text-xs font-normal text-[var(--dim)]">万亿美元</span>
+                            </span>
+                            {data.marginUs.stats && !data.marginUs.seedStats ? <LabelChip label={data.marginUs.stats.label} invert={data.marginUs.stats.invert} big /> : null}
                           </div>
-                          <div className="mt-1.5 text-xs">
-                            {data.marginUs.yoyPct != null ? (
-                              <span className={moveColor(data.marginUs.yoyPct)}>
-                                同比 {data.marginUs.yoyPct >= 0 ? "+" : ""}
-                                {data.marginUs.yoyPct.toFixed(1)}%
-                              </span>
-                            ) : null}
-                            <span className="text-[var(--dim)]"> · 距历史高点 {data.marginUs.distHighPct.toFixed(1)}%</span>
+                          <div className="mt-2 grid grid-cols-2 gap-2">
+                            <SubMetric label="同比" value={data.marginUs.yoyPct != null ? `${data.marginUs.yoyPct >= 0 ? "+" : ""}${data.marginUs.yoyPct.toFixed(1)}%` : "—"} cls={data.marginUs.yoyPct != null ? moveColor(data.marginUs.yoyPct) : "text-[var(--dim)]"} />
+                            <SubMetric label="距历史高点" value={`${data.marginUs.distHighPct.toFixed(1)}%`} />
+                            <SubMetric label="现金账户自由余额" value={data.marginUs.cashM != null ? `${fmt(data.marginUs.cashM / 1e6, 3)} 万亿` : "—"} />
+                            <SubMetric label="已存样本" value={`${data.marginUs.points} 个月`} />
+                          </div>
+                          <div aria-hidden className="mt-2 h-12" />
+                          <div className="mt-1">
+                            <Sparkline values={data.marginUs.chart.slice(-12).map((pt) => pt.debt)} />
+                            <div className="h-4 truncate text-xs leading-4 text-[var(--dim)]">近 12 个月走势 · 月度</div>
                           </div>
                           {data.marginUs.stats ? (
-                            <div className="mt-2">
-                              <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--dim)]">
-                                <span>{data.marginUs.seedStats ? `百分位（仅 ${data.marginUs.stats.count} 个月窗口）` : `全历史百分位 ${data.marginUs.stats.percentile}`}</span>
-                                <LabelChip label={data.marginUs.stats.label} invert={data.marginUs.stats.invert} />
+                            <div className="mt-auto pt-2">
+                              <div className="mb-1 flex items-center justify-between text-xs text-[var(--dim)]">
+                                <span>{data.marginUs.seedStats ? `百分位 ${pctile(data.marginUs.stats.percentile)}（仅 ${data.marginUs.stats.count} 个月窗口）` : `全历史百分位 ${pctile(data.marginUs.stats.percentile)}`}</span>
+                                <span>样本 {data.marginUs.stats.count} 个月</span>
                               </div>
-                              <PctBar percentile={data.marginUs.stats.percentile} height="h-1.5" invert={data.marginUs.stats.invert} />
-                              <div className="mt-1 text-[11px] leading-snug text-[var(--dim)]">
-                                {data.marginUs.seedStats ? "全历史待 FINRA xlsx 接入 · " : `样本 ${data.marginUs.stats.count} 个月 · `}点开看与标普 500 的对照走势 →
+                              <PctBar percentile={data.marginUs.stats.percentile} height="h-1.5" invert={data.marginUs.stats.invert} hatched={data.marginUs.seedStats} />
+                              <div className="mt-1 text-xs leading-snug text-[var(--dim)]">
+                                {data.marginUs.seedStats ? "斜纹 = 短窗口百分位，与 A股近 5 年百分位不可直接比较；先看同比与距高点" : "全历史窗口，与 A股近 5 年百分位不可直接比较"}
                               </div>
                             </div>
                           ) : null}
                         </button>
-                      ) : null}
-                    </div>
-                  </section>
-                ) : null}
-
-                {data.fearGreed ? (
-                  <section aria-label="市场情绪" className="mt-6">
-                    <h2 className="font-serif-sc text-xl font-black text-[var(--text)]">市场情绪</h2>
-                    <button type="button" onClick={() => setView("us")} className="mt-2 block w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left sm:max-w-md">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="min-w-0 text-xs leading-snug text-[var(--dim)]">恐惧与贪婪指数（CNN）· 美股情绪温度计</span>
-                        <span className="shrink-0 text-xs text-[var(--dim)]">{data.fearGreed.updatedBj} 北京时间</span>
-                      </div>
-                      <div className="mt-1 flex items-center gap-3">
-                        <div className="w-[132px] shrink-0">
-                          <FearGreedGauge score={data.fearGreed.score} labels={false} />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-baseline gap-2">
-                            <span className="font-serif-sc text-2xl font-bold leading-none text-[var(--text)]">{data.fearGreed.score.toFixed(1)}</span>
-                            <span
-                              className="rounded-full px-2 py-0.5 text-xs font-bold"
-                              style={{ background: fgBand(data.fearGreed.score).color, color: fgBand(data.fearGreed.score).onColor }}
-                            >
+                      ) : (
+                        <div className="flex h-full flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3 text-sm text-[var(--dim)]">保证金负债（FINRA）：数据未到</div>
+                      )}
+                      {data.fearGreed ? (
+                        <button type="button" onClick={() => setView("us")} className="hover-lift flex h-full flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left">
+                          <div className="flex h-5 items-baseline justify-between gap-2 overflow-hidden">
+                            <span className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--text)]">恐惧与贪婪指数（CNN）</span>
+                            <span className="flex shrink-0 items-center gap-1.5 text-xs tabular-nums text-[var(--dim)]">{data.fearGreed.dateBj}<StaleBadge date={data.fearGreed.dateBj} /></span>
+                          </div>
+                          <div className="mt-1 flex h-[30px] items-baseline gap-2 overflow-hidden whitespace-nowrap">
+                            <span className="text-[26px] font-bold leading-none tracking-tight tabular-nums text-[var(--text)]">
+                              {data.fearGreed.score.toFixed(1)}
+                              <span className="ml-0.5 text-xs font-normal text-[var(--dim)]">分</span>
+                            </span>
+                            <span className="rounded-md px-2.5 py-1 text-sm font-semibold" style={{ background: fgBand(data.fearGreed.score).color, color: fgBand(data.fearGreed.score).onColor }}>
                               {fgBand(data.fearGreed.score).label}
                             </span>
                           </div>
-                          <div className="mt-1.5 text-xs text-[var(--dim)]">
-                            前收 {data.fearGreed.prevClose.toFixed(1)} · 1 周前 {data.fearGreed.prevWeek.toFixed(1)} · 1 月前 {data.fearGreed.prevMonth.toFixed(1)} · 1 年前 {data.fearGreed.prevYear.toFixed(1)}
+                          <div className="mt-2 grid grid-cols-2 gap-2">
+                            <SubMetric label="前收" value={data.fearGreed.prevClose.toFixed(1)} />
+                            <SubMetric label="1 周前" value={data.fearGreed.prevWeek.toFixed(1)} />
+                            <SubMetric label="1 月前" value={data.fearGreed.prevMonth.toFixed(1)} />
+                            <SubMetric label="1 年前" value={data.fearGreed.prevYear.toFixed(1)} />
+                          </div>
+                          <div className="mt-2 h-12 overflow-hidden">
+                            <FgSegmentBar score={data.fearGreed.score} />
+                          </div>
+                          <div className="mt-1">
+                            <Sparkline values={data.fearGreed.chart.slice(-250).map((pt) => pt.v)} color={fgBand(data.fearGreed.score).color} />
+                            <div className="h-4 truncate text-xs leading-4 text-[var(--dim)]">近 1 年走势 · {Math.min(250, data.fearGreed.chart.length)} 个交易日</div>
                           </div>
                           {data.fearGreed.stats ? (
-                            <div className="mt-2">
-                              <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--dim)]">
-                                <span>近 1 年百分位 {data.fearGreed.stats.percentile}</span>
-                                <LabelChip label={data.fearGreed.stats.label} invert={data.fearGreed.stats.invert} />
+                            <div className="mt-auto pt-2">
+                              <div className="mb-1 flex items-center justify-between text-xs text-[var(--dim)]">
+                                <span>近 1 年相对位置 · 百分位 {pctile(data.fearGreed.stats.percentile)}（{data.fearGreed.stats.label}）</span>
+                                <span>样本 {data.fearGreed.stats.count} 日</span>
                               </div>
                               <PctBar percentile={data.fearGreed.stats.percentile} height="h-1.5" invert={data.fearGreed.stats.invert} />
-                              <div className="mt-1 text-[11px] leading-snug text-[var(--dim)]">样本 {data.fearGreed.stats.count} 个交易日（端点历史 1 年）· 点开看 7 个分项与历史走势 →</div>
+                              <div className="mt-1 text-xs leading-snug text-[var(--dim)]">绝对分看上方分段条；百分位只是近 1 年相对位置，两者口径不同</div>
                             </div>
                           ) : null}
-                        </div>
-                      </div>
-                    </button>
+                        </button>
+                      ) : (
+                        <div className="flex h-full flex-col rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3 text-sm text-[var(--dim)]">恐惧与贪婪指数（CNN）：数据未到</div>
+                      )}
+                    </div>
                   </section>
                 ) : null}
 
                 {data.signals.length > 0 ? (
-                  <section aria-label="决策信号速览" className="mt-6">
+                  <section aria-label="决策信号速览" className="mt-4">
                     <div className="flex items-baseline justify-between gap-2">
-                      <h2 className="font-serif-sc text-xl font-black text-[var(--text)]">决策信号速览</h2>
-                      <button type="button" onClick={() => setView("signals")} className="shrink-0 py-1 text-xs text-[var(--accent)]">全部信号与依据 →</button>
+                      <h2 className="text-[16px] font-semibold tracking-tight text-[var(--text)]">决策信号速览 <span className="text-xs font-normal text-[var(--dim)]">{signalCountText(data.signals)}</span></h2>
+                      <button type="button" onClick={() => setView("signals")} className="shrink-0 py-1 text-xs text-[var(--accent-text)]">全部信号 →</button>
                     </div>
-                    <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4">
+                    <div className="mt-2 card-grid cg-chips">
                       {data.signals.map((s) =>
                         s.missing ? (
                           <button
@@ -6353,45 +7150,32 @@ export function App() {
                             type="button"
                             onClick={() => setView("signals")}
                             aria-label={`${s.name}：数据未到，点开看缺失原因`}
-                            className="rounded-lg border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 px-2 py-1 text-left text-[11px] leading-[15px] text-[var(--dim)]"
+                            title={`${s.name}：数据未到`}
+                            className="flex min-h-[52px] min-w-0 items-center overflow-hidden rounded-md border border-[var(--border)] bg-[var(--surface-2)]/60 px-2 py-1 text-left text-xs leading-[16px] text-[var(--dim)]"
                           >
-                            {s.name}：数据未到
+                            <span className="line-clamp-2 w-full min-w-0">{s.name.replace(/（[^）]*）/g, "")}：数据未到</span>
                           </button>
                         ) : (
                           <button
                             key={s.key}
                             type="button"
                             onClick={() => setView("signals")}
-                            className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-left text-[11px] leading-[15px] text-[var(--text)]"
+                            title={`${s.name}：${toneMark(s.tone)} ${s.verdict}`}
+                            className="flex min-h-[52px] min-w-0 items-center overflow-hidden rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-left text-xs leading-[16px] text-[var(--text)]"
                           >
-                            {s.name}：<span className={toneTextClass(s.tone)}>{s.verdict}</span>
+                            <span className="line-clamp-2 w-full min-w-0">{s.name.replace(/（[^）]*）/g, "")}：<span className={toneTextClass(s.tone)}>{toneMark(s.tone)} {s.verdict}</span></span>
                           </button>
                         ),
                       )}
                     </div>
-                    {/* F-P2-8: same legend as the signals page — the
-                        overview strip previously showed coloured verdicts
-                        with no key. Wraps on phone. */}
-                    <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--dim)]" aria-label="信号颜色图例">
-                      <span className="font-medium text-[var(--text)]">图例</span>
-                      <span className="inline-flex items-center gap-1"><span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ background: toneBarColor("buy") }} />红 = 倾向买入</span>
-                      <span className="inline-flex items-center gap-1"><span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ background: toneBarColor("reduce") }} />金 = 减仓</span>
-                      <span className="inline-flex items-center gap-1"><span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ background: toneBarColor("hold") }} />灰 = 观望</span>
-                      <span className="inline-flex items-center gap-1"><span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ background: toneBarColor("avoid") }} />绿 = 回避</span>
-                    </p>
-                    {data.signals.some((s) => s.missing) ? (
-                      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-                        {data.signals.filter((s) => s.missing).length} 条信号的数据这次没拉到，位置保留在信号页并注明了缺失原因；下一次刷新数据到了自动恢复。
-                      </p>
-                    ) : null}
                   </section>
                 ) : null}
 
                 {data.calendar.events.some((e) => !e.past) ? (
-                  <section aria-label="近期大事" className="mt-6">
+                  <section aria-label="近期大事" className="mt-4">
                     <div className="flex items-baseline justify-between gap-2">
-                      <h2 className="font-serif-sc text-xl font-black text-[var(--text)]">近期大事</h2>
-                      <button type="button" onClick={() => setView("calendar")} className="shrink-0 py-1 text-xs text-[var(--accent)]">未来 1–3 个月日历 →</button>
+                      <h2 className="text-[16px] font-semibold tracking-tight text-[var(--text)]">近期大事</h2>
+                      <button type="button" onClick={() => setView("calendar")} className="shrink-0 py-1 text-xs text-[var(--accent-text)]">全部日历 →</button>
                     </div>
                     <div className="mt-2 grid gap-2">
                       {data.calendar.events
@@ -6402,9 +7186,10 @@ export function App() {
                             key={`${e.date}-${e.title}`}
                             type="button"
                             onClick={() => setView("calendar")}
-                            className="flex items-baseline gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] px-3.5 py-2.5 text-left"
+                            className="flex items-baseline gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] px-3.5 py-2.5 text-left"
                           >
-                            <span className="shrink-0 text-xs font-medium text-[var(--accent)]">{e.date.slice(5)}</span>
+                            <span className="shrink-0 text-xs font-medium tabular-nums text-[var(--accent-text)]">{e.date.slice(5)}</span>
+                            <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--chip-bg)] px-2 py-0.5 text-xs text-[var(--chip-text)]">{e.category}{e.impact === "High" ? " · 高影响" : /美联储|FOMC|CPI|非农|议息/.test(e.title) ? " · 重要（粗分）" : ""}</span>
                             {/* F-P2-6: phone wraps the full event name (no
                                 ellipsis cut); ≥sm keeps the single-line
                                 truncate the desktop layout already had. */}
@@ -6416,31 +7201,31 @@ export function App() {
                   </section>
                 ) : null}
 
-                <section aria-label="模块入口" className="mt-6">
-                  <SectionHead title="模块总览 · 点进每个模块往下钻" />
-                  <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <section aria-label="模块入口" className="mt-4">
+                  <SectionHead title="模块" />
+                  <div className="mt-3 card-grid cg24">
                     {modules.map((mod) => (
                       <button
                         key={mod.id}
                         type="button"
                         onClick={() => setView(mod.id)}
-                        className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4 text-left"
+                        className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3 text-left"
                       >
                         <div className="flex items-baseline justify-between gap-2">
                           <span className="font-serif-sc text-base font-bold text-[var(--text)]">{mod.title}</span>
-                          <span className="shrink-0 text-[var(--accent)]" aria-hidden>→</span>
+                          <span className="shrink-0 text-[var(--accent-text)]" aria-hidden>→</span>
                         </div>
-                        <div className="mt-2 text-xs font-medium text-[var(--text)]">{mod.stat}</div>
+                        <div className="mt-auto pt-2 text-xs font-medium text-[var(--text)]">{mod.stat}</div>
                       </button>
                     ))}
                   </div>
                 </section>
 
                 {data.coverage.length > 0 ? (
-                  <section aria-label="数据覆盖" className="mt-6">
+                  <section aria-label="数据覆盖" className="mt-4">
                     <details>
                       <summary className="cursor-pointer py-1 text-sm font-medium text-[var(--text)]">
-                        数据覆盖 · 静态种子库（{data.coverage.length} 条序列）
+                        数据覆盖（{data.coverage.length} 条序列）
                       </summary>
                       {/* Phone (<640px): card list, first 20 + expand-all —
                           every field fits the screen width, no horizontal
@@ -6455,7 +7240,7 @@ export function App() {
                               <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-[var(--dim)]">
                                 <span>起始 {c.from}</span>
                                 <span>最新 {c.to}</span>
-                                <span className="text-[var(--text)]">{c.points.toLocaleString()} 点</span>
+                                <span className="text-[var(--text)]">{c.points.toLocaleString("zh-CN")} 点</span>
                               </div>
                             </li>
                           ))}
@@ -6471,8 +7256,8 @@ export function App() {
                           </button>
                         ) : null}
                       </div>
-                      <div className="mt-2 hidden overflow-x-auto sm:block">
-                        <table className="w-full min-w-[520px] text-xs">
+                      <div className="mt-2 hidden max-h-[520px] overflow-auto sm:block">
+                        <table className="w-full min-w-[520px] text-xs [&_th]:sticky [&_th]:top-0 [&_th]:bg-[var(--bg)]">
                           <thead>
                             <tr className="border-b border-[var(--border)] text-left text-[var(--dim)]">
                               <th className="py-1.5 pr-2 font-medium">序列</th>
@@ -6486,8 +7271,8 @@ export function App() {
                               <tr key={c.key} className="border-b border-[var(--border)]/50">
                                 <td className="py-1 pr-2 text-[var(--text)]">{coverageName(c.key, data.instruments)}</td>
                                 <td className="py-1 pr-2 text-[var(--dim)]">{c.from}</td>
-                                <td className="py-1 pr-2 text-[var(--dim)]">{c.to}</td>
-                                <td className="py-1 text-right text-[var(--text)]">{c.points.toLocaleString()}</td>
+                                <td className={`py-1 pr-2 ${(staleDays(c.to) ?? 0) > 4 ? "font-medium text-[var(--warn)]" : "text-[var(--dim)]"}`}>{c.to}{(staleDays(c.to) ?? 0) > 4 ? `（滞后 ${staleDays(c.to)} 天）` : ""}</td>
+                                <td className="py-1 text-right text-[var(--text)]">{c.points.toLocaleString("zh-CN")}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -6499,9 +7284,10 @@ export function App() {
               </>
             ) : null}
 
-            {FRESH_BY_VIEW[view] ? <FreshLine stages={data.stages} items={FRESH_BY_VIEW[view]!} /> : null}
+            {view !== "overview" && FRESH_BY_VIEW[view] ? <FreshLine stages={data.stages} items={FRESH_BY_VIEW[view]!} /> : null}
 
             {view === "cloud" ? (
+              <Suspense fallback={<div className="h-[420px] animate-pulse rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]" role="status" aria-label="云图加载中" />}>
               <CloudView
                 cloud={cloudQ.data?.cloud}
                 stages={data.stages}
@@ -6514,6 +7300,7 @@ export function App() {
                   cn: (() => { const i = data.instruments.find((x) => x.key === "csi300"); return i ? { pct: i.changePct, date: i.date } : null; })(),
                 }}
               />
+              </Suspense>
             ) : null}
 
             {view === "chronicle" ? (
@@ -6531,7 +7318,7 @@ export function App() {
                 <InstrumentList instruments={byAsset("us")} goMethod={goMethod} />
                 {byAsset("uswatch").length > 0 ? (
                   <>
-                    <h3 className="mt-5 font-serif-sc text-lg font-bold text-[var(--text)]">自选个股与原油 ETF</h3>
+                    <h3 className="mt-5 font-serif-sc text-lg font-bold text-[var(--text)]">自选个股</h3>
                     <div className="mt-3">
                       <InstrumentList instruments={byAsset("uswatch")} goMethod={goMethod} peByKey={watchPeByKey} peStatus={watchPeStatus} />
                     </div>
@@ -6540,7 +7327,7 @@ export function App() {
                 {data.fibs.length > 0 ? (
                   <>
                     <h3 className="mt-5 font-serif-sc text-lg font-bold text-[var(--text)]">斐波那契回撤 · 52 周锚点</h3>
-                    <div className="mt-3 grid gap-3">
+                    <div className="mt-3 grid gap-2">
                       {data.fibs.map((f) => (
                         <FibCard key={f.key} fib={f} goMethod={goMethod} />
                       ))}
@@ -6550,14 +7337,14 @@ export function App() {
                 {data.marginUs ? (
                   <MarginUsSection block={data.marginUs} stages={data.stages} goMethod={goMethod} />
                 ) : (
-                  <div className="mt-6 rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 p-4">
+                  <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3">
                     <p className="text-sm font-bold text-[var(--text)]">保证金负债 · 美股杠杆存量（FINRA 月度，数据尚未入库）</p>
                   </div>
                 )}
                 {data.fearGreed ? (
                   <FearGreedSection block={data.fearGreed} stages={data.stages} />
                 ) : (
-                  <div className="mt-6 rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 p-4">
+                  <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3">
                     <p className="text-sm font-bold text-[var(--text)]">恐惧与贪婪指数 · 市场情绪温度计（CNN，数据尚未入库）</p>
                   </div>
                 )}
@@ -6566,22 +7353,47 @@ export function App() {
 
             {view === "ussec" ? (
               <SectorView
-                title="美股板块轮动 · 11 大行业"
+                title="美股板块"
 
                 instruments={byAsset("ussec")}
                 benchmarkName="标普 500"
                 goMethod={goMethod}
+                benchmarkInst={data.instruments.find((i) => i.key === "spx")}
               />
             ) : null}
 
             {view === "usdiv" ? (
               <SectorView
-                title="美股红利 ETF · 六种流派深挖"
-
+                title="美股红利 ETF"
+                desc="看红利先看股息率与分红稳定性，价格百分位只标位置。股息率/派息月历：数据源未提供程序化分红日历时卡内如实标注暂无，不估算；有收益率百分位块的卡以该块为准。"
                 instruments={byAsset("usdiv")}
                 benchmarkName="标普 500"
                 goMethod={goMethod}
               />
+            ) : null}
+            {view === "usdiv" && data.dividend.length > 0 ? (
+              <section className="mt-6">
+                <h3 className="text-base font-bold text-[var(--text)]">股息率与派息一览</h3>
+                <ScrollHint className="mt-2 overflow-x-auto rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+                  <table className="w-full min-w-[640px] text-sm">
+                    <thead><tr className="border-b border-[var(--border)] text-left text-xs text-[var(--dim)]">
+                      <th className="py-1 pr-2 font-normal">标的</th><th className="py-1 pr-2 font-normal">股息率（近12月）</th><th className="py-1 pr-2 font-normal">近12月每份分红</th><th className="py-1 pr-2 font-normal">派息月份</th><th className="py-1 font-normal">数据日期 / 状态</th>
+                    </tr></thead>
+                    <tbody>
+                      {[...data.dividend].sort((x, y) => (y.divYieldPct ?? -1) - (x.divYieldPct ?? -1)).map((d) => (
+                        <tr key={d.key} className="border-b border-[var(--border)]/50">
+                          <td className="py-1.5 pr-2 font-medium text-[var(--text)]">{d.name}</td>
+                          <td className="py-1.5 pr-2 tabular-nums">{d.divYieldPct != null ? `${fmt(d.divYieldPct, 2)}%` : "暂未取得"}</td>
+                          <td className="py-1.5 pr-2 tabular-nums">{d.ttmDividendPerShare != null ? `${fmt(d.ttmDividendPerShare, 3)} ${d.currency}` : "—"}</td>
+                          <td className="py-1.5 pr-2">{d.payoutMonths.length ? d.payoutMonths.map((m) => `${m}月`).join("、") : "暂无日历"}</td>
+                          <td className="py-1.5 text-xs text-[var(--dim)]">{d.date || "—"}{d.statusNote ? ` · ${d.statusNote}` : ""}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </ScrollHint>
+                <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">股息率 = 近 12 个月分红 ÷ 现价；派息月份为已观察到的除息月份。缺失项如实标注，不估算、不拿价格涨幅冒充。</p>
+              </section>
             ) : null}
 
             {view === "cn" ? (
@@ -6590,13 +7402,15 @@ export function App() {
                   title="A股大盘"
 
                 />
-                {data.cnMoney.length > 0 ? (
+                {data.cnMoney.filter((c) => !["southboundSh", "southboundSz", "hsiFwdPe"].includes(c.key)).length > 0 ? (
                   <>
-                    <h3 className="mt-4 text-base font-bold text-[var(--text)]">资金面 · 成交额、两融、南向与股债性价比</h3>
-                    <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                      {data.cnMoney.map((c) => (
-                        <IndicatorCard key={c.key} ind={c} goMethod={goMethod} />
-                      ))}
+                    <h3 className="mt-4 text-base font-bold text-[var(--text)]">资金面 · 成交额（沪深分腿）、两融、南向与股债性价比</h3>
+                    <div className="mt-2 card-grid cg23 cg-gap3">
+                      {data.cnMoney
+                        .filter((c) => !["southboundSh", "southboundSz", "hsiFwdPe"].includes(c.key))
+                        .map((c) => (
+                          <IndicatorCard key={c.key} ind={c} goMethod={goMethod} fillChart={data.cnMoney.some((x) => (x.chart?.length ?? 0) >= 2)} />
+                        ))}
                     </div>
                     <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
                       <span className="font-medium text-[var(--text)]">涨跌家数（沪深 300 成分口径）：</span>
@@ -6605,7 +7419,7 @@ export function App() {
                           涨 {cnBreadth.up} 只 · 平 {cnBreadth.flat} 只 · 跌 {cnBreadth.down} 只（共 {cnBreadth.total} 只成分股，云图快照 {cnBreadth.asOf || "日期暂无"}）。
                         </>
                       ) : (
-                        <>云图快照尚未拉取到，暂时算不出。</>
+                        <>暂无云图快照</>
                       )}
                     </p>
                   </>
@@ -6613,17 +7427,17 @@ export function App() {
                 {data.marginCn ? (
                   <MarginCnSection block={data.marginCn} stages={data.stages} goMethod={goMethod} />
                 ) : (
-                  <div className="mt-6 rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 p-4">
+                  <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3">
                     <p className="text-sm font-bold text-[var(--text)]">融资余额 · 沪深两市杠杆存量与流向（数据尚未入库）</p>
                   </div>
                 )}
-                <InstrumentList instruments={byAsset("cn")} goMethod={goMethod} />
+                <InstrumentList instruments={byAsset("cn")} goMethod={goMethod} gridCls="cg-lg3" />
               </section>
             ) : null}
 
             {view === "cnsec" ? (
               <SectorView
-                title="A股板块轮动 · 红利 / 消费 / 科技 / 能源…"
+                title="A股板块"
 
                 instruments={byAsset("cnsec")}
                 benchmarkName="沪深 300"
@@ -6635,9 +7449,21 @@ export function App() {
               <section>
                 <SectionHead
                   title="港股与恒生科技"
-
+                  desc="恒生科技两只 ETF 差异：3033 为港股上市 ETF（港币计价），513180 为 A 股上市跨境 ETF（人民币计价、含汇率与溢价因素）；两者跟踪同一指数，涨跌差主要来自汇率、交易时段与溢价，不合并成一张卡以免掩盖溢价。"
                 />
                 <InstrumentList instruments={byAsset("hk")} goMethod={goMethod} />
+                {data.cnMoney.filter((c) => ["southbound", "southboundSh", "southboundSz", "hsiFwdPe"].includes(c.key)).length > 0 ? (
+                  <>
+                    <h3 className="mt-5 text-base font-bold text-[var(--text)]">南向资金分腿与恒生估值</h3>
+                    <div className="mt-2 card-grid cg2">
+                      {data.cnMoney
+                        .filter((c) => ["southbound", "southboundSh", "southboundSz", "hsiFwdPe"].includes(c.key))
+                        .map((c) => (
+                          <IndicatorCard key={c.key} ind={c} goMethod={goMethod} />
+                        ))}
+                    </div>
+                  </>
+                ) : null}
               </section>
             ) : null}
 
@@ -6648,49 +7474,44 @@ export function App() {
 
                 />
                 <InstrumentList instruments={byAsset("gold")} goMethod={goMethod} />
-                {goldDerived.length > 0 ? (
-                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                    {goldDerived.map((d) => (
-                      <IndicatorCard key={d.key} ind={d} goMethod={goMethod} />
-                    ))}
-                  </div>
+                {goldDerived.length + goldAnchorCards.length > 0 ? (
+                  <>
+                    <h3 className="mt-5 text-base font-bold text-[var(--text)]">金价锚：实际利率、盈亏平衡与相关性</h3>
+                    <div className="mt-2 card-grid cg2">
+                      {[...goldDerived, ...goldAnchorCards].map((d) => (
+                        <IndicatorCard key={d.key} ind={d} goMethod={goMethod} fillChart={[...goldDerived, ...goldAnchorCards].some((x) => (x.chart?.length ?? 0) >= 2)} />
+                      ))}
+                    </div>
+                  </>
                 ) : null}
                 {goldAnchorCards.length > 0 || goldRealLast || wallstStage ? (
                   <>
-                    <h3 className="mt-5 text-base font-bold text-[var(--text)]">黄金的宏观锚 · 实际利率</h3>
-                    {goldAnchorCards.length > 0 ? (
-                      <div className="mt-2 grid gap-3 sm:grid-cols-2">
-                        {goldAnchorCards.map((f) => (
-                          <IndicatorCard key={f.key} ind={f} goMethod={goMethod} />
-                        ))}
-                      </div>
-                    ) : null}
                     {wallstFailed && goldRealCard ? (
                       <p className="mt-2 rounded-[var(--radius)] border border-[var(--gold)]/50 bg-[var(--gold)]/10 p-3 text-sm leading-relaxed text-[var(--text)]">
-                        华尔街分块上次刷新未完全成功（{wallstWhen}，状态：{wallstStage?.status === "error" ? "失败" : "部分失败"}），本次没有拉到新的实际利率——上方卡片就是最后成功落库的数据：最后值 {goldRealCard.value.toFixed(2)}%，最后成功日期 {goldRealCard.date}。下一次华尔街分块刷新成功后自动更新为新值。
-                        {wallstStage?.detail ? <span className="mt-1 block text-xs text-[var(--dim)]">失败原因：{wallstStage.detail}</span> : null}
+                        实际利率未更新（{wallstWhen}）：最后值 {goldRealCard.value.toFixed(2)}%，最后成功日期 {goldRealCard.date}。
+                        {wallstStage?.detail ? <span className="mt-1 block text-xs text-[var(--dim)]">原因：{wallstStage.detail}</span> : null}
                       </p>
                     ) : null}
                     {!goldRealCard ? (
-                      <div className="mt-2 rounded-[var(--radius)] border border-dashed border-[var(--border)] bg-[var(--surface-2)]/60 p-4">
+                      <div className="mt-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-2)]/60 p-3">
                         <p className="text-sm font-bold text-[var(--text)]">美国 10 年实际利率（TIPS）· 完整卡片本次未生成</p>
                         {goldRealLast ? (
                           <>
                             <p className="mt-1.5 text-sm leading-relaxed text-[var(--text)]">
                               最后值 <span className="font-serif-sc text-xl font-bold">{goldRealLast.value.toFixed(2)}%</span>
-                              <span className="text-[var(--dim)]"> · 最后成功日期 {goldRealLast.date}（库中已落库 {goldRealLast.points} 个历史点）</span>
+                              <span className="text-[var(--dim)]"> · 最后成功日期 {goldRealLast.date}（已存 {goldRealLast.points} 个历史点）</span>
                             </p>
                           </>
                         ) : (
-                          <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">实际利率至今无成功落库记录，无最后值可显示。</p>
+                          <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">实际利率至今无成功更新记录，无最后值可显示。</p>
                         )}
                       </div>
                     ) : null}
                   </>
                 ) : null}
-                <h3 className="mt-5 text-base font-bold text-[var(--text)]">季度手工备注 · 央行购金 / COMEX 持仓 / GLD 持仓</h3>
-                <div className="mt-2 grid gap-3 sm:grid-cols-3">
-                  <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
+                <h3 className="mt-5 text-base font-bold text-[var(--text)]">央行购金 · COMEX · GLD <span className="text-xs font-normal text-[var(--dim)]">（期货投机仓与 ETF 实物持仓合并对照，静态公告值）</span></h3>
+                <div className="mt-2 card-grid cg-sm3">
+                  <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
                     <p className="text-sm font-bold text-[var(--text)]">央行购金（2026 年三季度）</p>
                     <p className="mt-1.5 text-2xl font-bold text-[var(--text)]">321.2 吨</p>
                     <p className="text-xs text-[var(--dim)]">全球央行预估净买入 · 同比 +42%</p>
@@ -6699,16 +7520,13 @@ export function App() {
                       <li>年初至今累计 675 吨（同比 +6%）</li>
                       <li>各国上报合计仅 120 吨，未上报部分约占 63%；上报买家前两位：中国 63 吨、波兰 40 吨；俄罗斯减持 19 吨为唯一大额卖家</li>
                     </ul>
-                    <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
-                      参考信号：单季预估买入高于 5 年均值（227 吨）= 利率逻辑之外有结构买盘托底；若单季跌破 150 吨且黄金 ETF 同步流出，非利率支撑减弱，需重新评估。
-                    </p>
-                    <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]">
+                    <p className="mt-auto pt-2.5 text-xs leading-relaxed text-[var(--dim)]">
                       来源：世界黄金协会《Gold Demand Trends Q3 2026》，2026-11-03 发布（数据期：2026 年三季度）·{" "}
                       <a className="underline" href="https://www.gold.org/goldhub/research/gold-demand-trends/gold-demand-trends-q3-2026" target="_blank" rel="noreferrer">gold.org 报告页</a>
                     </p>
                   </div>
-                  <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
-                    <p className="text-sm font-bold text-[var(--text)]">COMEX 持仓（2026-11-10）</p>
+                  <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+                    <p className="text-sm font-bold text-[var(--text)]">COMEX 持仓（2026-11-10） <StaleBadge date="2026-11-10" /></p>
                     <p className="mt-1.5 text-2xl font-bold text-[var(--text)]">净多 112,341 手</p>
                     <p className="text-xs text-[var(--dim)]">管理基金（投机盘）净多头 · 周环比 +8,727 手</p>
                     <ul className="mt-2.5 list-disc space-y-1 pl-4 text-sm leading-relaxed text-[var(--text)]">
@@ -6716,32 +7534,24 @@ export function App() {
                       <li>历史对比：上一周（11-03）103,614 手，9 月底 120,318 手；低于 2026 年内高点（8 月底约 144,747 手）</li>
                       <li>3 年 COT 指数约 42 / 100，处中段，不拥挤</li>
                     </ul>
-                    <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
-                      参考信号：净多处 3 年区间中段 = 中性；若 COT 指数冲上 85 以上且金价滞涨，警惕多头踩踏；净多跌破 5 万手则说明投机盘已大幅撤离。
-                    </p>
-                    <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]">
+                    <p className="mt-auto pt-2.5 text-xs leading-relaxed text-[var(--dim)]">
                       来源：美国商品期货交易委员会（CFTC）Commitments of Traders 分解报告，COMEX 黄金（代码 088691），持仓日 2026-11-10（周二收盘，周五发布）
                     </p>
                   </div>
-                  <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-4">
-                    <p className="text-sm font-bold text-[var(--text)]">GLD 持仓（2026-11-18）</p>
+                  <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] p-3">
+                    <p className="text-sm font-bold text-[var(--text)]">GLD 持仓（2026-11-18） <StaleBadge date="2026-11-18" /></p>
                     <p className="mt-1.5 text-2xl font-bold text-[var(--text)]">1,044.12 吨</p>
-                    <p className="text-xs text-[var(--dim)]">SPDR Gold Shares 实物持仓 · 当日 −4.56 吨</p>
+                    <p className="text-xs text-[var(--dim)]">SPDR Gold Shares 实物持仓 · 该日 −4.56 吨</p>
                     <ul className="mt-2.5 list-disc space-y-1 pl-4 text-sm leading-relaxed text-[var(--text)]">
                       <li>11 月至今 +2.47 吨；2026 年至今 −26.44 吨（2025 年末 1,070.56 吨）</li>
                       <li>历史对比：为历史峰值 1,353.35 吨（2012-12-07）的 77.2%</li>
                       <li>对照：全球黄金 ETF 持仓三季度净增 211 吨、季末达纪录 4,256 吨（WGC）——全球在增，增量主要在欧洲与亚洲基金，GLD 单只年内略减</li>
                     </ul>
-                    <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
-                      参考信号：全球 ETF 持仓创纪录 + 央行大买 = 两路长钱同向；若 GLD 单月净流出超 30 吨且金价同步破位，说明配置盘在撤，需谨慎。
-                    </p>
-                    <p className="mt-2.5 text-xs leading-relaxed text-[var(--dim)]">
+                    <p className="mt-auto pt-2.5 text-xs leading-relaxed text-[var(--dim)]">
                       来源：SPDR Gold Trust 发行商日度持仓档案，数据日 2026-11-18（美股收盘）
                     </p>
                   </div>
                 </div>
-                <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
-                  缺位说明：{goldRealCard ? "实际利率已改由美国财政部官网每日实际收益率曲线供给（见上方卡片）；" : goldRealLast ? `实际利率（美国财政部官网实际收益率曲线）本次未拉到——最后成功落库值为 ${goldRealLast.value.toFixed(2)}%（最后成功日期 ${goldRealLast.date}，见上方兜底卡），连通恢复后完整卡片会自动恢复；` : "实际利率（美国财政部官网实际收益率曲线）本次未拉到，且至今无成功落库记录、无最后值可显示，连通恢复后会自动出现在上方；"}</p>
               </section>
             ) : null}
 
@@ -6753,17 +7563,24 @@ export function App() {
                 />
                 <InstrumentList instruments={byAsset("macro")} goMethod={goMethod} />
 
-                <h3 className="mt-6 text-base font-bold text-[var(--text)]">宏观数据序列 · 美国月频</h3>
-                <p className="mt-1.5 text-[11px] text-[var(--dim)]">本模块数据更新于 {stageTimeText(data.stages, "wallst")}</p>
+                <h3 className="mt-4 text-base font-bold text-[var(--text)]">美国宏观序列（月频 + 周频初请）</h3>
+                <p className="mt-1.5 text-xs text-[var(--dim)]">数据更新于 {stageTimeText(data.stages, "wallst")}</p>
                 {data.macroFred.length > 0 ? (
-                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <div className="mt-3 card-grid cg2">
                     {data.macroFred.map((f) => (
-                      <IndicatorCard key={f.key} ind={f} goMethod={goMethod} />
+                      <IndicatorCard key={f.key} ind={f} goMethod={goMethod} fillChart={data.macroFred.some((x) => (x.chart?.length ?? 0) >= 2)} />
                     ))}
                   </div>
                 ) : null}
+                {data.macroStatus.filter((x) => x.status !== "ok").length > 0 ? (
+                  <ul className="mt-3 space-y-1 rounded-[var(--radius)] border border-[var(--gold)]/50 bg-[var(--gold)]/10 p-3 text-xs leading-relaxed text-[var(--text)]">
+                    {data.macroStatus.filter((x) => x.status !== "ok").map((x) => (
+                      <li key={x.key}>{x.name}：{x.note || (x.status === "missing" ? "尚未取得" : x.status === "stale" ? "数据已滞后" : "数据不完整")}{x.date ? `（最新 ${x.date}）` : ""}</li>
+                    ))}
+                  </ul>
+                ) : null}
                 {macroMissing.length > 0 ? (
-                  <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">缺位：{macroMissing.join("；")}。</p>
+                  <p className="mt-3 rounded-[var(--radius)] border border-[var(--gold)]/50 bg-[var(--gold)]/10 p-3 text-xs leading-relaxed text-[var(--text)]">月频数据缺位：{macroMissing.join("；")}。本轮未拉到，不以旧值冒充当期；下次定时刷新重试，拉到后自动补卡。</p>
                 ) : null}
               </section>
             ) : null}
@@ -6776,22 +7593,35 @@ export function App() {
 
             {view === "history" ? <HistoryView data={data} goMethod={goMethod} /> : null}
 
-            {view === "signals" ? <SignalsView data={data} /> : null}
+            {view === "signals" ? <SignalsView data={data} goMethod={goMethod} /> : null}
 
             {view === "bottomtop" ? <BottomTopView data={data} /> : null}
 
             {view === "aihw" ? <AiHardwareView data={data} /> : null}
 
+            {view === "secval" ? <SectorValuationView data={data} /> : null}
+
             {view === "methods" ? <MethodLibrary /> : null}
 
-            <footer className="mt-12 border-t border-[var(--border)] pt-4 text-xs leading-relaxed text-[var(--dim)]">
-              <p>
-                数据来源：价格与指数来自 Yahoo Finance（各交易所最新常规收盘，恒生科技、A股板块、债券 ETF 均为上市 ETF 代理）；中美各期限国债收益率、SHIBOR、两融余额、成交额与南向资金每日净买入来自东方财富数据中心（SHIBOR 为中国外汇交易中心公布值的转引，南向为港交所每日披露值的转引）；红利低波（H30269）与上证红利（000015）指数股息率来自中证指数官网每日估值文件（股息率1/总股本口径）；沪深 300 与 10 只 A 股板块 ETF 的历史 PE 序列来自中证指数官网（指数公司发布的市盈率，月末点、近 5 年窗口）；标普 500 的历史 PE 序列来自 Multpl（月度 TTM，1871 年至今、近 5 年窗口，与耶鲁 Shiller 序列 1830 个月重叠交叉核对一致），其 CAPE 历史序列来自耶鲁 Shiller（截至 2023-09，源站未更新、当前值暂缺）；恒生指数的当前 TTM PE 与年度历史来自 Siblis Research（月度序列未公开，无 5 年百分位）；SPDR 板块与美股红利 ETF 的历史 PE 自 2026-11-20 起每周积累 Yahoo 当期 TTM PE（非官方序列，满 8 点后显示百分位）；前瞻 PE 为手工积累（标普 500 取 FactSet Earnings Insight、纳指 100 取 Siblis 当月值）；纳斯达克 100 的当前 TTM PE 与年度历史来自 Siblis Research（月度序列未公开，无 5 年百分位）；恒生国企/恒生科技等没有可用的权威免费历史 PE 来源，其卡片标注「暂无历史 PE 数据」，不估算；实际利率与通胀预期来自美国财政部官网每日收益率曲线、政策利率（EFFR）与 ACM 期限溢价来自纽约联储官网、消费者信心来自密歇根大学消费者调查官网、CPI 与失业率来自美国劳工统计局（BLS）官方 API、核心 PCE 同比来自美国经济分析局（BEA）经美联储 FRED 分发的价格指数、金融条件指数来自芝加哥联储官方数据接口（api.data.chicagofed.org）；信用利差、广义美元等来自美联储 FRED 数据库；企业利润来自美国经济分析局（BEA）NIPA 直连（FRED 镜像兜底）；大事日历来自美联储官网议息日程、BEA 发布日程、Faireconomy 经济日历与 Nasdaq 财报日历；
-                融资余额（沪深两市，近 5 年日度）来自上交所官网融资融券汇总与深交所披露（深市经东方财富数据中心镜像转引、与深交所披露逐项交叉核对，两市合计为沪 + 深相加、不含北交所，与两融余额卡的三市口径分开标注）；美股保证金负债与自由信用余额来自 FINRA Margin Statistics 官方月度统计（xlsx 全历史，月度、滞后约一个月）；恐惧与贪婪指数来自 CNN Business Fear &amp; Greed Index（production.dataviz.cnn.io 官方数据端点，盘中更新）；
-                回购定盘利率来自中国外汇交易中心（ChinaMoney），交易所回购 GC007 / GC001 来自东方财富行情；国开债−国债 10Y 利差（月末）来自中债收益率曲线（中债国债与中债国开债收益率曲线，中央国债登记结算公司 yield.chinabond.com.cn）。另有三处非官方输入，仅用于成分与分类、不提供价格与收益率数据：标普 500 与纳斯达克 100 成分表来自 Wikipedia、A 股行业分类来自新浪财经（Sina）、沪深 300 成分权重来自中证指数官网（CSI）。全部指标（均线、RSI、MACD、布林带、波动率、回撤、动量、利差、相关性、历史百分位）由程序对近 5–20 年日线数据直接计算；
-                点右上角“刷新数据”即可更新，刷新只走程序抓取，不消耗 AI token。
+            <footer className="mt-8 border-t border-[var(--border)] pt-3 text-xs leading-relaxed text-[var(--dim)]">
+              <p className="mb-1.5 flex flex-wrap gap-x-3 gap-y-0.5">
+                <span className="font-semibold text-[var(--text)]">市场数据终端 v2.10</span>
+                <span>数据截点：{data.updatedAt ? fmtBjTime(data.updatedAt) : "暂无"}</span>
+                <span>时区：北京时间（UTC+8）</span>
+                <span>最后成功刷新：{data.updatedAt ? fmtBjTime(data.updatedAt) : "暂无"}</span>
+                <span>失败项：{data.refreshStatus === "ok" || !data.refreshDetail ? 0 : data.refreshDetail.split("；").filter(Boolean).length} 项</span>
+                <span>来源清单见下方展开</span>
+                <a href="/logout" className="underline underline-offset-2 hover:text-[var(--text)]">退出登录</a>
               </p>
-              <p className="mt-2">本页是数据分析工具，不构成投资建议。</p>
+              <details>
+                <summary className="py-1 font-medium">数据来源与口径 ▸</summary>
+                <p className="mt-1">
+                数据来源：价格与指数来自 Yahoo Finance（各交易所最新常规收盘，恒生科技、A股板块、债券 ETF 均为上市 ETF 代理）；中美各期限国债收益率、SHIBOR、两融余额、成交额与南向资金每日净买入来自东方财富数据中心（SHIBOR 为中国外汇交易中心公布值的转引，南向为港交所每日披露值的转引，含沪股通/深股通分腿）；红利低波（H30269）与上证红利（000015）指数股息率来自中证指数官网每日估值文件（股息率1/总股本口径）；沪深 300 与 10 只 A 股板块 ETF 的历史 PE 序列来自中证指数官网（指数公司发布的市盈率，月末点、近 5 年窗口）；标普 500 的历史 PE 序列来自 Multpl（月度 TTM，1871 年至今、近 5 年窗口，与耶鲁 Shiller 序列 1830 个月重叠交叉核对一致），其 CAPE 历史序列来自耶鲁 Shiller（截至 2023-09，源站未更新、当前值暂缺）；恒生指数的当前 TTM PE 与年度历史来自 Siblis Research（月度序列未公开，无 5 年百分位）；SPDR 板块与美股红利 ETF 的历史 PE 自 2026-11-20 起每周积累 Yahoo 当期 TTM PE（非官方序列，满 8 点后显示百分位）；前瞻 PE 为手工积累（标普 500 取 FactSet Earnings Insight、纳指 100 取 Siblis 当月值）；纳斯达克 100 的当前 TTM PE 与年度历史来自 Siblis Research（月度序列未公开，无 5 年百分位）；恒生国企/恒生科技等没有可用的权威免费历史 PE 来源，其卡片标注「暂无历史 PE 数据」，不估算；实际利率与通胀预期来自美国财政部官网每日收益率曲线、政策利率（EFFR）与 ACM 期限溢价来自纽约联储官网、消费者信心来自密歇根大学消费者调查官网、CPI、核心 CPI、失业率与非农就业来自美国劳工统计局（BLS）官方 API（FRED 镜像兜底）、初请失业金来自 FRED（美国劳工部周度发布）、核心 PCE 同比来自美国经济分析局（BEA）经美联储 FRED 分发的价格指数、金融条件指数来自芝加哥联储官方数据接口（api.data.chicagofed.org）；信用利差、广义美元等来自美联储 FRED 数据库；企业利润来自美国经济分析局（BEA）NIPA 直连（FRED 镜像兜底）；大事日历来自美联储官网议息日程、BEA 发布日程、Faireconomy 经济日历与 Nasdaq 财报日历；
+                融资余额（沪深两市，近 5 年日度）来自上交所官网融资融券汇总与深交所披露（深市经东方财富数据中心镜像转引、与深交所披露逐项交叉核对，两市合计为沪 + 深相加、不含北交所，与两融余额卡的三市口径分开标注）；美股保证金负债与自由信用余额来自 FINRA Margin Statistics 官方月度统计（官方全历史文件，月度、滞后约一个月）；恐惧与贪婪指数来自 CNN Business Fear &amp; Greed Index（production.dataviz.cnn.io 官方数据端点，盘中更新）；
+                回购定盘利率来自中国外汇交易中心（ChinaMoney），交易所回购 GC007 / GC001 来自东方财富行情；国开债−国债 10Y 利差（月末）来自中债收益率曲线（中债国债与中债国开债收益率曲线，中央国债登记结算公司 yield.chinabond.com.cn）。另有三处非官方输入，仅用于成分与分类、不提供价格与收益率数据：标普 500 与纳斯达克 100 成分表来自 Wikipedia、A 股行业分类来自新浪财经（Sina）、沪深 300 成分权重来自中证指数官网（CSI）。全部指标（均线、RSI、MACD、布林带、波动率、回撤、动量、利差、相关性、历史百分位）由程序对近 5–20 年日线数据直接计算；
+                </p>
+              </details>
+              <p className="mt-2">数据分析工具，不构成投资建议。</p>
             </footer>
           </>
         )}

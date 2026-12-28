@@ -2,7 +2,7 @@
 // (period pill / 盘前 pill / index selector / settings popover).
 // Presentational: all state lives in CloudView
 // and arrives as props. Copy & option tables come from ./copy.
-import { SectionHead, signed, stageTimeText } from "../shared";
+import { SectionHead, signed, stageTimeText, StaleBadge } from "../shared";
 import type { api, ApiResponse } from "../api";
 import { CLOUD_INDEX_MENU, CLOUD_PERIODS, CLOUD_TITLE, cloudUpdatedLine } from "./copy";
 import type { CloudMarketId, CloudPeriodKey, CloudSession } from "./types";
@@ -46,7 +46,10 @@ export function CloudToolbar({
   return (
     <>
       <SectionHead title={CLOUD_TITLE} />
-      <p className="mt-1.5 text-[11px] text-[var(--dim)]">{cloudUpdatedLine(stageTimeText(stages, cloudStage), isRut, indexName, asOf)}</p>
+      <p className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--dim)]">
+        <span>{cloudUpdatedLine(stageTimeText(stages, cloudStage), isRut, indexName, asOf)}</span>
+        <StaleBadge date={asOf} />
+      </p>
 
       {/* Top bar, copied from the reference app (photo 1/3): period
           pill left, 盘前 session pill, index pill opening the dark
@@ -55,7 +58,7 @@ export function CloudToolbar({
           reference's share icon is NOT copied: sharing belongs to the
           shell, and a dead share button would be a fake control. */}
       <div className="relative mt-3">
-        <div className="flex items-center gap-2 rounded-t-[var(--radius)] bg-[#131a24] px-2.5 py-2">
+        <div className="flex items-center gap-2 rounded-t-[var(--radius)] bg-[#11161d] px-2.5 py-2">
           <button
             type="button"
             onClick={() => onToggleMenu("period")}
@@ -70,7 +73,7 @@ export function CloudToolbar({
               type="button"
               onClick={onToggleSession}
               aria-pressed={session === "pre"}
-              aria-label={session === "pre" ? "盘前口径已开，点击回到收盘口径" : "切换到盘前口径（快照抓取时的盘前涨跌）"}
+              aria-label={session === "pre" ? "盘前口径已开，点击回到收盘口径" : "切换到盘前口径（最近一次盘前涨跌）"}
               className={`shrink-0 rounded-full px-3.5 py-1.5 text-sm font-medium ${session === "pre" ? "bg-[var(--accent)] text-white" : "bg-white/10 text-white/60"}`}
             >
               盘前
@@ -96,11 +99,11 @@ export function CloudToolbar({
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
               <line x1="4" y1="7" x2="20" y2="7" />
-              <circle cx="9" cy="7" r="2.2" fill="#131a24" />
+              <circle cx="9" cy="7" r="2.2" fill="#11161d" />
               <line x1="4" y1="12" x2="20" y2="12" />
-              <circle cx="15" cy="12" r="2.2" fill="#131a24" />
+              <circle cx="15" cy="12" r="2.2" fill="#11161d" />
               <line x1="4" y1="17" x2="20" y2="17" />
-              <circle cx="7" cy="17" r="2.2" fill="#131a24" />
+              <circle cx="7" cy="17" r="2.2" fill="#11161d" />
             </svg>
           </button>
         </div>
@@ -110,7 +113,7 @@ export function CloudToolbar({
         ) : null}
 
         {menuOpen === "period" ? (
-          <div className="absolute left-2 top-full z-30 mt-1 w-36 rounded-2xl bg-[#0b1220] py-1.5 shadow-2xl" role="menu" aria-label="选择时段">
+          <div className="absolute left-2 top-full z-30 mt-1 w-36 rounded-2xl bg-[#0b0e11] py-1.5 shadow-2xl" role="menu" aria-label="选择时段">
             {CLOUD_PERIODS.map((p) => (
               <button
                 key={p.id}
@@ -127,7 +130,7 @@ export function CloudToolbar({
         ) : null}
 
         {menuOpen === "index" ? (
-          <div className="absolute left-1/2 top-full z-30 mt-1 w-60 max-w-[86vw] -translate-x-1/2 rounded-3xl bg-[#0b1220] py-2 shadow-2xl" role="menu" aria-label="选择指数">
+          <div className="absolute left-1/2 top-full z-30 mt-1 w-60 max-w-[86vw] -translate-x-1/2 rounded-3xl bg-[#0b0e11] py-2 shadow-2xl" role="menu" aria-label="选择指数">
             <div className="px-4 pb-1 pt-1 text-center text-[15px] font-semibold text-white">
               {indexName} <span aria-hidden>∧</span>
             </div>
@@ -149,14 +152,14 @@ export function CloudToolbar({
             ))}
             <div className="mx-4 mt-1.5 border-t border-white/10 px-2 pb-1 pt-2 text-center text-[11px] text-white/50">
               {asOf
-                ? `休市 · ${["周日", "周一", "周二", "周三", "周四", "周五", "周六"][new Date(`${asOf}T00:00:00Z`).getUTCDay()] ?? ""}收盘 · 快照 ${asOf}`
-                : "暂无快照"}
+                ? `休市 · ${["周日", "周一", "周二", "周三", "周四", "周五", "周六"][new Date(`${asOf}T00:00:00Z`).getUTCDay()] ?? ""}收盘 · 行情日期 ${asOf}`
+                : "暂无行情数据"}
             </div>
           </div>
         ) : null}
 
         {menuOpen === "settings" ? (
-          <div className="absolute right-2 top-full z-30 mt-1 w-60 rounded-2xl bg-[#0b1220] p-3 shadow-2xl" aria-label="云图设置">
+          <div className="absolute right-2 top-full z-30 mt-1 w-60 rounded-2xl bg-[#0b0e11] p-3 shadow-2xl" aria-label="云图设置">
             {(
               [
                 {

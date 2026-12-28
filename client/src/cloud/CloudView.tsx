@@ -4,15 +4,16 @@
 // drawer. Split out of App.tsx in 2026-11-19: helpers in ./utils,
 // copy & option tables in ./copy, the top bar in ./CloudToolbar and
 // the detail drawer in ./CloudDetail. Behaviour unchanged.
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type ApiResponse } from "../api";
 import { fmt, signed } from "../shared";
 import { CloudDetail } from "./CloudDetail";
 import { CloudToolbar } from "./CloudToolbar";
-import { CLOUD_LOADING_TEXT, CLOUD_PERIODS, CLOUD_RUT_EMPTY_TEXT, cloudEmptyText } from "./copy";
+import { CLOUD_ERROR_TEXT, CLOUD_PERIODS, CLOUD_RUT_EMPTY_TEXT, CLOUD_STAGE_FETCHING, CLOUD_STAGE_FETCHING_SLOW, CLOUD_STAGE_LAYOUT, CLOUD_TIMEOUT_TEXT, cloudEmptyText } from "./copy";
+import { CloudSkeleton } from "./CloudSkeleton";
 import type { CloudData, CloudDetailSel, CloudGroup, CloudPeriodKey, CloudSession, CloudStock, OfficialDay, TmRect } from "./types";
-import { CLOUD_MIN_TILE_W, cloudVal, CLOUD_STAR_CODES, cloudTileBg, cloudTileFg, cloudPctColor, cloudBreadth, cloudHeadline, cloudTextWidth, cloudTileTier, squarifyInto, groupStocks } from "./utils";
+import { CLOUD_MIN_FONT_PX, CLOUD_MIN_TILE_W, cloudVal, CLOUD_STAR_CODES, cloudTileBg, cloudTileFg, cloudPctColor, cloudBreadth, cloudHeadline, cloudTextWidth, cloudTileTier, squarifyInto, groupStocks } from "./utils";
 
 type Stages = ApiResponse<typeof api, "getDashboard">["stages"];
 
@@ -64,17 +65,57 @@ export function CloudView({
   const [detail, setDetail] = useState<CloudDetailSel | null>(null);
   // Period selected inside the detail drawer (its pill row).
   const [detailPeriod, setDetailPeriod] = useState<CloudPeriodKey>("d1");
+  // Second observer on App's ["cloud"] query (same key + queryFn, so
+  // react-query dedupes to one fetch): App passes only the data down,
+  // and without the query state this view could not tell loading from
+  // failed — a failed getCloud used to sit on a bare 加载中… forever
+  // (2026-12-19 NAS report). retry stays off here so the retry button
+  // is the single, visible retry path; staleTime/gcTime keep a return
+  // visit painting from cache (stale data revalidates in background).
+  const cloudQ = useQuery({
+    queryKey: ["cloud"],
+    queryFn: () => api.getCloud({}),
+    staleTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+  const cloudData = cloud ?? cloudQ.data?.cloud;
+  // Loading spell bookkeeping for the skeleton: elapsed seconds, the
+  // 20s timeout surface, and one painted 正在计算布局… frame between
+  // data landing and the (synchronous, ~500-tile) layout render — but
+  // only when this mount actually waited, never on a cache hit.
+  const [waitSec, setWaitSec] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+  const [layoutReady, setLayoutReady] = useState(() => cloud !== undefined);
+  const waitedRef = useRef(false);
+  useEffect(() => {
+    if (cloudData) {
+      if (!waitedRef.current) {
+        setLayoutReady(true);
+        return;
+      }
+      const raf = requestAnimationFrame(() => setLayoutReady(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    waitedRef.current = true;
+    setLayoutReady(false);
+    setWaitSec(0);
+    const started = Date.now();
+    const timer = window.setInterval(() => setWaitSec(Math.floor((Date.now() - started) / 1000)), 500);
+    return () => window.clearInterval(timer);
+  }, [cloudData, attempt]);
   const emptyMkt: CloudData["us"] = { asOf: "", sizeBasis: market === "cn" || market === "rut" ? "weight" : "cap", unit: market === "cn" ? "元" : "美元", stocks: [] };
-  const mkt = cloud
+  const mkt = cloudData
     ? market === "us"
-      ? cloud.us
+      ? cloudData.us
       : market === "ndx"
-        ? cloud.ndx
+        ? cloudData.ndx
         : market === "dow"
-          ? cloud.dow
+          ? cloudData.dow
           : market === "rut"
-            ? cloud.rut
-            : cloud.cn
+            ? cloudData.rut
+            : cloudData.cn
     : emptyMkt;
   const indexName = market === "us" ? "标普 500" : market === "ndx" ? "纳斯达克 100" : market === "dow" ? "道琼斯工业平均" : market === "rut" ? "罗素 2000" : "沪深 300";
   // Russell 2000 is a labelled SUBSET (top 200 IWM holdings), never the
@@ -96,16 +137,39 @@ export function CloudView({
   // officialDay prop); this estimate survives only as a labelled
   // cross-check line under the selector and as the fallback when an
   // official day change is honestly missing.
-  const constituentDay = (mm: CloudData["us"] | undefined): number | null => {
-    if (!mm || mm.stocks.length === 0) return null;
-    let w = 0;
-    let n = 0;
-    for (const s of mm.stocks) {
-      w += s.weight;
-      n += s.weight * s.d1;
-    }
-    return w > 0 ? Math.round((n / w) * 100) / 100 : null;
-  };
+  // Memoized per snapshot: the selector asks for every market on every
+  // render, and each estimate walks that market's whole constituent list.
+  const constituentEstimates = useMemo(() => {
+    const est = (mm: CloudData["us"] | undefined): number | null => {
+      if (!mm || mm.stocks.length === 0) return null;
+      let w = 0;
+      let n = 0;
+      for (const s of mm.stocks) {
+        w += s.weight;
+        n += s.weight * s.d1;
+      }
+      return w > 0 ? Math.round((n / w) * 100) / 100 : null;
+    };
+    return {
+      us: est(cloudData?.us),
+      ndx: est(cloudData?.ndx),
+      dow: est(cloudData?.dow),
+      rut: est(cloudData?.rut),
+      cn: est(cloudData?.cn),
+    };
+  }, [cloudData]);
+  const constituentDay = (mm: CloudData["us"] | undefined): number | null =>
+    mm === cloudData?.us
+      ? constituentEstimates.us
+      : mm === cloudData?.ndx
+        ? constituentEstimates.ndx
+        : mm === cloudData?.dow
+          ? constituentEstimates.dow
+          : mm === cloudData?.rut
+            ? constituentEstimates.rut
+            : mm === cloudData?.cn
+              ? constituentEstimates.cn
+              : null;
   // What a selector button actually prints: the official index day
   // move when the dashboard has one, else the labelled estimate.
   const selectorDay = (id: "us" | "ndx" | "dow" | "rut" | "cn", mm: CloudData["us"] | undefined): { day: number | null; official: boolean } => {
@@ -118,19 +182,28 @@ export function CloudView({
   // carry a captured premarket change. Zero coverage means the toggle
   // has nothing honest to show — the map then stays on close values
   // and says why, instead of dressing close numbers as premarket.
-  const preCount = mkt.stocks.filter((s) => s.pre != null).length;
+  const preCount = useMemo(() => mkt.stocks.filter((s) => s.pre != null).length, [mkt.stocks]);
   const preActive = session === "pre" && market !== "cn" && preCount > 0;
   const effSession: CloudSession = preActive ? "pre" : "close";
   const effPeriod: CloudPeriodKey = preActive ? "d1" : period;
   const effCap = preActive ? CLOUD_PERIODS[0]!.cap : periodMeta.cap;
 
-  const sectors = groupStocks(mkt.stocks, (s) => s.sector, effPeriod, effSession);
+  const sectors = useMemo(
+    () => groupStocks(mkt.stocks, (s) => s.sector, effPeriod, effSession),
+    [mkt.stocks, effPeriod, effSession],
+  );
   const sector = sectors.find((g) => g.name === sectorName) ?? null;
-  const industries = sector ? groupStocks(sector.stocks, (s) => s.industry || "其他", effPeriod, effSession) : [];
+  const industries = useMemo(
+    () => (sector ? groupStocks(sector.stocks, (s) => s.industry || "其他", effPeriod, effSession) : []),
+    [sector, effPeriod, effSession],
+  );
   // Industry view: every industry in the whole market as its own group,
   // regardless of which sector it belongs to (US = GICS industry buckets,
   // CN = the Sina/Eastmoney industry classification already on each row).
-  const allIndustries = groupStocks(mkt.stocks, (s) => s.industry || "其他", effPeriod, effSession);
+  const allIndustries = useMemo(
+    () => groupStocks(mkt.stocks, (s) => s.industry || "其他", effPeriod, effSession),
+    [mkt.stocks, effPeriod, effSession],
+  );
   const industryGroup = industrySel ? allIndustries.find((g) => g.name === industrySel) ?? null : null;
   const drilled = sector !== null || industryGroup !== null;
 
@@ -192,19 +265,42 @@ export function CloudView({
   // a colour-only or half-labelled brick.
   const [mapEl, setMapEl] = useState<HTMLDivElement | null>(null);
   const [mapW, setMapW] = useState(0);
-  useEffect(() => {
+  // Measure before paint (layout effect) and keep whole pixels only:
+  // the old ResizeObserver-only path first laid out at tileScale 1 /
+  // desktop height, painted it, then re-laid-out at the real width —
+  // two full fixpoint layouts and a visible jump on every entry. The
+  // layout below also stays empty until mapW is known, so the fixpoint
+  // runs exactly once per real width.
+  useLayoutEffect(() => {
     if (!mapEl) return;
-    const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width ?? 0;
-      if (w > 0) setMapW(w);
-    });
+    const apply = (w: number) => {
+      const rounded = Math.round(w);
+      if (rounded > 0) setMapW((prev) => (prev === rounded ? prev : rounded));
+    };
+    apply(mapEl.clientWidth);
+    const ro = new ResizeObserver((entries) => apply(entries[0]?.contentRect.width ?? 0));
     ro.observe(mapEl);
     return () => ro.disconnect();
   }, [mapEl]);
   const tileScale = mapW > 0 ? mapW / VW : 1;
   // Phone-width containers (< 640px physical) get the tall canvas;
   // anything wider keeps the base height exactly as before.
-  const VH = baseVH * (mapW > 0 && mapW < 640 ? PHONE_VH_BOOST : 1);
+  const [winH, setWinH] = useState(0);
+  useEffect(() => {
+    const apply = () => setWinH(window.innerHeight);
+    apply();
+    window.addEventListener("resize", apply);
+    return () => window.removeEventListener("resize", apply);
+  }, []);
+  // v2.8 fill-the-container height: on desktop the canvas stretches
+  // UP to the viewport (minus header/toolbar/legend) when the base
+  // aspect would leave the map shorter than the screen — never
+  // squashes below the base aspect, so no labelled tile is lost to
+  // the stretch. Zoom > 1 and the phone boost already exceed the
+  // viewport and are untouched.
+  const aspectVH = baseVH * (mapW > 0 && mapW < 640 ? PHONE_VH_BOOST : 1);
+  const fillVH = mapW >= 640 && winH > 0 && tileScale > 0 ? Math.max(0, (winH - 240) / tileScale) : 0;
+  const VH = Math.max(aspectVH, fillVH);
 
   // The exact label strings a tile would print for this stock under
   // the active period/session — the adaptive gate (cloudTileTier)
@@ -212,7 +308,7 @@ export function CloudView({
   const tileLabelText = (s: CloudStock): { pctText: string; priceText: string } => {
     const v = cloudVal(s, effPeriod, effSession);
     return {
-      pctText: v == null ? "—" : `${signed(v, Math.abs(v) >= 100 ? 0 : 1)}%`,
+      pctText: v == null ? "—" : Math.abs(v) < 0.05 ? "0.0%" : `${signed(v, Math.abs(v) >= 100 ? 0 : 1)}%`,
       priceText: fmt(s.price, 2),
     };
   };
@@ -221,7 +317,14 @@ export function CloudView({
   // the area below the group's header strip. Which grouping feeds the top
   // level depends on the view: sectors (板块视图）, all-market industries
   // （行业视图）, or the drill-down inside one sector / one industry.
-  const layout = (() => {
+  // Memoized: the fixpoint below (squarify + per-tile label gating,
+  // up to 20 passes per group) used to re-run on EVERY render — menu
+  // toggles, drawer opens, each ResizeObserver tick. It now re-runs
+  // only when an input that can move a tile actually changes.
+  const layout = useMemo(() => {
+    if (mapW === 0) {
+      return { groups: [] as CloudGroup[], groupRects: [] as TmRect[], tiles: new Map<string, TmRect>(), headers: new Map<string, { rect: TmRect; headerH: number }>() };
+    }
     const groups =
       viewMode === "industry"
         ? industryGroup
@@ -311,21 +414,25 @@ export function CloudView({
       }
     }
     return { groups, groupRects, tiles, headers };
-  })();
+    // sizeOf/groupDispSize/tileLabelText close over sizeMode, market,
+    // unitSym, effPeriod, effSession — all listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapW, VH, tileScale, viewMode, sector, industries, sectors, allIndustries, industryGroup, sizeMode, market, unitSym, effPeriod, effSession]);
 
   // ▽ corner mark: the largest stock (by true weight) of each
   // sector|industry cluster — the lead tile of a drillable group, the
   // tiles that carry ▽ in the reference app.
-  const industryLeaders = new Map<string, string>();
-  {
+  const industryLeaders = useMemo(() => {
+    const leaders = new Map<string, string>();
     const best = new Map<string, { code: string; weight: number }>();
     for (const s of mkt.stocks) {
       const k = `${s.sector}|${s.industry || "其他"}`;
       const cur = best.get(k);
       if (!cur || s.weight > cur.weight) best.set(k, { code: s.code, weight: s.weight });
     }
-    for (const [k, val] of best) industryLeaders.set(k, val.code);
-  }
+    for (const [k, val] of best) leaders.set(k, val.code);
+    return leaders;
+  }, [mkt.stocks]);
 
   const openDetail = (s: CloudStock) => {
     const sec = sectors.find((g) => g.name === s.sector);
@@ -350,6 +457,7 @@ export function CloudView({
     enabled: !!detail,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
+    retry: false,
   });
   const sd = detailQ.data?.detail;
 
@@ -385,7 +493,7 @@ export function CloudView({
     // common Chinese name when one exists （苹果/英伟达/亚马逊 — as the
     // reference app does), the ticker otherwise.
     const headline = cloudHeadline(s, market);
-    const pctText = v == null ? "—" : `${signed(v, Math.abs(v) >= 100 ? 0 : 1)}%`;
+    const pctText = v == null ? "—" : Math.abs(v) < 0.05 ? "0.0%" : `${signed(v, Math.abs(v) >= 100 ? 0 : 1)}%`;
     // Tile faces (user rulings 2026-11-19 22:24 + 2026-11-20):
     // labels adapt to the tile's physical size — level 4 = name/code
     // + Chinese name, return, price, cap · weight (and NOTHING else:
@@ -398,7 +506,8 @@ export function CloudView({
     // below serves only the layout's keep-largest rule for a group
     // too small to fit even one line: it prints the single shortest
     // whole label (name or code, whichever measures narrower) at
-    // 8px — one line, never four squeezed lines.
+    // the 9px floor — one line, never four squeezed lines; below
+    // that physical size it shows no text at all.
     const w = r.w;
     const pw = w * tileScale;
     const tier = cloudTileTier(s, market, unitSym, r, tileScale, pctText, fmt(s.price, 2));
@@ -406,24 +515,30 @@ export function CloudView({
     if (tier && tier.level === 4) {
       body = (
         <>
-          <span className="block whitespace-nowrap font-bold" style={{ fontSize: tier.headPx }}>{tier.headText}</span>
-          <span className="block whitespace-nowrap font-medium" style={{ fontSize: tier.pctPx }}>{pctText}</span>
-          <span className="block whitespace-nowrap opacity-90" style={{ fontSize: tier.pricePx }}>{fmt(s.price, 2)}</span>
-          <span className="block whitespace-nowrap opacity-90" style={{ fontSize: tier.capPx }}>{tier.capText}</span>
+          <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap font-bold" style={{ fontSize: tier.headPx }}>{tier.headText}</span>
+          <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap font-medium" style={{ fontSize: tier.pctPx }}>{pctText}</span>
+          <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap opacity-90" style={{ fontSize: tier.pricePx }}>{fmt(s.price, 2)}</span>
+          <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap opacity-90" style={{ fontSize: tier.capPx }}>{tier.capText}</span>
         </>
       );
     } else if (tier && tier.level === 2) {
       body = (
         <>
-          <span className="block whitespace-nowrap font-bold" style={{ fontSize: tier.headPx }}>{tier.headText}</span>
-          <span className="block whitespace-nowrap font-medium" style={{ fontSize: tier.pctPx }}>{pctText}</span>
+          <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap font-bold" style={{ fontSize: tier.headPx }}>{tier.headText}</span>
+          <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap font-medium" style={{ fontSize: tier.pctPx }}>{pctText}</span>
         </>
       );
     } else if (tier) {
-      body = <span className="block whitespace-nowrap font-bold" style={{ fontSize: tier.headPx }}>{tier.headText}</span>;
+      body = <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap font-bold" style={{ fontSize: tier.headPx }}>{tier.headText}</span>;
+    } else if (r.h * tileScale >= CLOUD_MIN_FONT_PX * 1.2 + 2 && pw >= 18) {
+      // Keep-largest fallback: one line at the 9px floor, ellipsised
+      // if needed — never smaller type.
+      const fallbackText = cloudTextWidth(headline, CLOUD_MIN_FONT_PX) <= cloudTextWidth(s.code, CLOUD_MIN_FONT_PX) ? headline : s.code;
+      body = <span className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap font-bold" style={{ fontSize: CLOUD_MIN_FONT_PX }}>{fallbackText}</span>;
     } else {
-      const fallbackText = cloudTextWidth(headline, 8) <= cloudTextWidth(s.code, 8) ? headline : s.code;
-      body = <span className="block whitespace-nowrap text-[8px] font-bold">{fallbackText}</span>;
+      // Too small for even the floor size: colour only, no text
+      // (the button's aria-label still names the stock).
+      body = null;
     }
     // Corner marks, as in the reference: ★ top-left on the user's own
     // watchlist/holding names （美光 in the photo), ▽ top-right on the
@@ -482,7 +597,7 @@ export function CloudView({
         viewMode={viewMode}
         sizeMode={sizeMode}
         zoom={zoom}
-        indexDay={(id) => selectorDay(id, id === "us" ? cloud?.us : id === "ndx" ? cloud?.ndx : id === "dow" ? cloud?.dow : cloud?.cn)}
+        indexDay={(id) => selectorDay(id, id === "us" ? cloudData?.us : id === "ndx" ? cloudData?.ndx : id === "dow" ? cloudData?.dow : cloudData?.cn)}
         onToggleMenu={(w) => setMenuOpen(menuOpen === w ? null : w)}
         onCloseMenu={() => setMenuOpen(null)}
         onPickPeriod={pickPeriod}
@@ -496,7 +611,7 @@ export function CloudView({
       {/* Breadcrumb when drilled into a sector */}
       {sector ? (
         <nav aria-label="云图层级" className="mt-3 flex flex-wrap items-center gap-1 text-sm">
-          <button type="button" onClick={() => { setSectorName(null); setDetail(null); }} className="rounded px-1.5 py-1 font-medium text-[var(--accent)]">
+          <button type="button" onClick={() => { setSectorName(null); setDetail(null); }} className="rounded px-1.5 py-1 font-medium text-[var(--accent-text)]">
             ‹ {indexName}
           </button>
           <span className="text-[var(--dim)]" aria-hidden>›</span>
@@ -510,7 +625,7 @@ export function CloudView({
       {/* Breadcrumb when drilled into one industry （行业视图） */}
       {industryGroup ? (
         <nav aria-label="云图层级" className="mt-3 flex flex-wrap items-center gap-1 text-sm">
-          <button type="button" onClick={() => { setIndustrySel(null); setDetail(null); }} className="rounded px-1.5 py-1 font-medium text-[var(--accent)]">
+          <button type="button" onClick={() => { setIndustrySel(null); setDetail(null); }} className="rounded px-1.5 py-1 font-medium text-[var(--accent-text)]">
             ‹ {indexName}行业
           </button>
           <span className="text-[var(--dim)]" aria-hidden>›</span>
@@ -521,8 +636,21 @@ export function CloudView({
         </nav>
       ) : null}
 
-      {!cloud ? (
-        <p className="py-10 text-center text-sm text-[var(--dim)]">{CLOUD_LOADING_TEXT}</p>
+      {!cloudData || !layoutReady ? (
+        <CloudSkeleton
+          stageText={cloudData ? CLOUD_STAGE_LAYOUT : waitSec >= 8 ? CLOUD_STAGE_FETCHING_SLOW : CLOUD_STAGE_FETCHING}
+          seconds={cloudData ? 0 : waitSec}
+          errorText={
+            cloudData
+              ? null
+              : cloudQ.isError && !cloudQ.isFetching
+                ? CLOUD_ERROR_TEXT
+                : waitSec >= 20
+                  ? CLOUD_TIMEOUT_TEXT
+                  : null
+          }
+          onRetry={() => { setAttempt((a) => a + 1); void cloudQ.refetch(); }}
+        />
       ) : mkt.stocks.length === 0 ? (
         <p className="py-10 text-center text-sm leading-relaxed text-[var(--dim)]">
           {isRut
@@ -531,12 +659,36 @@ export function CloudView({
         </p>
       ) : (
         <>
+          {/* v2.8 market breadth for the current scope (whole index,
+              or the drilled sector/industry): counts + up/down ratio.
+              Flat = inside the ±0.2% neutral band, same as tile grey. */}
+          {(() => {
+            const scopeStocks = sector ? sector.stocks : industryGroup ? industryGroup.stocks : mkt.stocks;
+            const b = cloudBreadth(scopeStocks, effPeriod, effSession);
+            const counted = b.up + b.flat + b.down;
+            const ratio = b.down > 0 ? (b.up / b.down).toFixed(2) : b.up > 0 ? "∞" : "—";
+            const upShare = counted > 0 ? ((b.up / counted) * 100).toFixed(0) : "—";
+            return (
+              <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--dim)]" aria-label="市场宽度">
+                <span className="font-medium text-[var(--text)]">
+                  {sector ? sector.name : industryGroup ? industryGroup.name : indexName}市场宽度
+                  （{preActive ? "盘前" : periodMeta.label}）
+                </span>
+                <span>上涨 <span className="font-semibold text-[var(--up)]">{b.up}</span> 只</span>
+                <span>平盘 <span className="font-semibold text-[var(--text)]">{b.flat}</span> 只</span>
+                <span>下跌 <span className="font-semibold text-[var(--down)]">{b.down}</span> 只</span>
+                <span>涨跌比 <span className="font-semibold text-[var(--text)]">{ratio}</span></span>
+                <span>上涨占比 <span className="font-semibold text-[var(--text)]">{upShare}%</span></span>
+                {b.missing > 0 ? <span>无{preActive ? "盘前" : ""}数据 {b.missing} 只</span> : null}
+              </p>
+            );
+          })()}
           <div
             ref={(el) => {
               setMapEl(el);
             }}
             className="relative w-full overflow-hidden rounded-b-[var(--radius)]"
-            style={{ aspectRatio: `${VW} / ${VH}`, background: "#131a24" }}
+            style={{ aspectRatio: `${VW} / ${VH}`, background: "#11161d" }}
             role="group"
             aria-label={sector ? `${sector.name}板块行业云图` : industryGroup ? `${industryGroup.name}行业个股云图` : viewMode === "industry" ? `${indexName}全市场行业云图` : `${indexName}全市场云图`}
           >
@@ -656,6 +808,25 @@ export function CloudView({
                 tile, no strip below the map), and the drawn tiles
                 renormalise to fill the whole wall. */}
             {layout.groups.flatMap((g) => g.stocks.map((s) => renderTile(s)))}
+          </div>
+          {/* v2.8 legend: swatches scale with the period cap (the old
+              fixed ±3% row barely changed colour on long periods),
+              ends labelled; area line states the real basis + mode. */}
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--dim)]" aria-label="云图图例">
+            <span className="font-medium text-[var(--text)]">图例</span>
+            <span className="inline-flex items-center gap-1">
+              <span>跌 −{effCap}%</span>
+              {[-1, -0.6, -0.3, -0.1, 0, 0.1, 0.3, 0.6, 1].map((f) => (
+                <span key={f} title={`${signed(f * effCap, effCap >= 10 ? 0 : 1)}%`} className="inline-block h-3 w-5 rounded-[2px]" style={{ background: cloudTileBg(f * effCap, effCap) }} />
+              ))}
+              <span>+{effCap}% 涨</span>
+            </span>
+            <span>颜色深浅 ∝ |涨跌幅|，±{effCap}% 封顶 · |涨跌|≤0.2%（含 0.0%）灰色</span>
+            <span>
+              面积 = {mkt.sizeBasis === "turnover" ? "成交额" : mkt.sizeBasis === "weight" ? "指数权重" : "市值"}
+              {sizeMode === "sqrt" ? "的平方根（均匀浏览，压缩大市值占比）" : "（真实比例）"}
+            </span>
+            <span>★ 自选/持仓（仅美股）· ▽ 行业内权重最大</span>
           </div>
 
           {detail ? (

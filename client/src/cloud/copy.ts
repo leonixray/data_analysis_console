@@ -15,7 +15,7 @@ export const CLOUD_PERIODS: { id: CloudPeriodKey; label: string; cap: number }[]
   { id: "y1", label: "1年", cap: 90 },
 ];
 
-// 指数菜单：只列本台有成分数据的 4 个指数（用户口径 2026-11-19），默认标普 500。
+// 指数菜单：只列本台有成分数据的 4 个指数，默认标普 500。
 export const CLOUD_INDEX_MENU: { id: CloudMarketId; label: string }[] = [
   { id: "us", label: "标普 500" },
   { id: "ndx", label: "纳斯达克 100" },
@@ -23,18 +23,26 @@ export const CLOUD_INDEX_MENU: { id: CloudMarketId; label: string }[] = [
   { id: "cn", label: "沪深 300" },
 ];
 
-export const CLOUD_TITLE = "云图 · 全市场热力图";
+export const CLOUD_TITLE = "云图";
 
 /** 标题下的时间行：云图数据更新于 <分块时间>（<快照口径>）· 行情截至 <日期>。 */
-export function cloudUpdatedLine(stageText: string, isRut: boolean, indexName: string, asOf: string): string {
-  return `云图数据更新于 ${stageText}（${isRut ? "罗素 2000 前 200 大成分快照 · 非全量" : `${indexName}成分快照`}）· 行情截至 ${asOf || "—"}`;
+export function cloudUpdatedLine(stageText: string, _isRut: boolean, _indexName: string, asOf: string): string {
+  return `数据更新于 ${stageText} · 行情截至 ${asOf || "—"}`;
 }
 
-export const CLOUD_LOADING_TEXT = "正在读取云图缓存…";
+export const CLOUD_LOADING_TEXT = "加载中…";
 
-export const CLOUD_RUT_EMPTY_TEXT = "罗素 2000 成分源待恢复：IWM 持仓文件被源站拦截，暂无数据。";
+// 加载阶段文案（骨架占位上显示，按实际阶段切换，不假报进度）。
+export const CLOUD_STAGE_FETCHING = "正在加载成分股…";
+export const CLOUD_STAGE_FETCHING_SLOW = "仍在加载成分股，网络或服务器较慢…";
+export const CLOUD_STAGE_LAYOUT = "正在计算布局…";
+export const CLOUD_TIMEOUT_TEXT = "加载超时，服务器没有响应。";
+export const CLOUD_ERROR_TEXT = "云图数据加载失败。";
+export const CLOUD_RETRY_TEXT = "重试";
+
+export const CLOUD_RUT_EMPTY_TEXT = "暂无数据";
 
 /** 成分未入库时的空状态文案（罗素 2000 以外）。 */
-export function cloudEmptyText(indexName: string): string {
-  return `云图${indexName}成分数据尚未入库，点右上角「刷新数据」拉取一次。`;
+export function cloudEmptyText(_indexName: string): string {
+  return "暂无数据";
 }

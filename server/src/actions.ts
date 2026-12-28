@@ -9,7 +9,6 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { privileged } from "@space/privileged";
 import { cloudActions } from "./cloud-actions";
-import { WATCHLIST } from "./watchlist";
 import { and, asc, count, desc, eq, gte, inArray, lt, max, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
@@ -34,6 +33,7 @@ const PRICE_SERIES: PriceCfg[] = [
   { key: "ndx", name: "纳斯达克 100", sub: "Nasdaq-100 · ^NDX", symbol: "^NDX", asset: "us", unit: "点", decimals: 2, benchmark: "spx", years: 20 },
   { key: "qqq", name: "QQQ", sub: "纳指100 ETF · QQQ", symbol: "QQQ", asset: "us", unit: "美元", decimals: 2, benchmark: "spx", years: 20 },
   { key: "voo", name: "VOO", sub: "标普500 ETF · VOO", symbol: "VOO", asset: "us", unit: "美元", decimals: 2, benchmark: "spx", years: 15 },
+  { key: "dow", name: "道琼斯工业指数", sub: "Dow Jones Industrial Average · ^DJI（30 只蓝筹，价格加权）", symbol: "^DJI", asset: "us", unit: "点", decimals: 2, benchmark: "spx", years: 20 },
   { key: "sse", name: "上证指数", sub: "000001 · 上海", symbol: "000001.SS", asset: "cn", unit: "点", decimals: 2, years: 20 },
   { key: "csi300", name: "沪深 300（510300）", sub: "华泰柏瑞沪深300 ETF · 510300.SS（指数代理）", symbol: "510300.SS", asset: "cn", unit: "元", decimals: 3, benchmark: "sse" },
   { key: "szcomp", name: "深证成指", sub: "399001 · 深圳", symbol: "399001.SZ", asset: "cn", unit: "点", decimals: 2, benchmark: "sse", years: 20 },
@@ -58,17 +58,29 @@ const PRICE_SERIES: PriceCfg[] = [
   { key: "tlt", name: "美债 20 年+ ETF（TLT）", sub: "iShares 20+ Year Treasury · TLT", symbol: "TLT", asset: "us", unit: "美元", decimals: 2 },
   { key: "ief", name: "美债 7-10 年 ETF（IEF）", sub: "iShares 7-10 Year Treasury · IEF（信用代理的国债腿）", symbol: "IEF", asset: "us", unit: "美元", decimals: 2 },
   { key: "hyg", name: "高收益债 ETF（HYG）", sub: "iShares iBoxx 高收益公司债 · HYG（信用风险胃口的市场代理）", symbol: "HYG", asset: "us", unit: "美元", decimals: 2 },
-  // US watchlist: 自选个股行（见 server/src/watchlist.ts，改那里即可），
-  // 与指数行同一条 Yahoo  pipeline、同一套卡片口径。USO 是原油 ETF，
-  // 补上期货 CL=F 没有的可交易原油敞口。
-  ...WATCHLIST,
+  // US watchlist: user holdings & focus names (美股页自选个股行）, same
+  // Yahoo pipeline and card口径 as the index row. USO is the crude-oil
+  // ETF — the tradable oil exposure the futures-only CL=F row lacked.
+  { key: "mu", name: "美光科技（MU）", sub: "Micron Technology · MU（存储芯片，持仓）", symbol: "MU", asset: "uswatch", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "be", name: "Bloom Energy（BE）", sub: "Bloom Energy · BE（燃料电池，持仓）", symbol: "BE", asset: "uswatch", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "googl", name: "谷歌 A（GOOGL）", sub: "Alphabet Class A · GOOGL（持仓）", symbol: "GOOGL", asset: "uswatch", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "avgo", name: "博通（AVGO）", sub: "Broadcom · AVGO（持仓）", symbol: "AVGO", asset: "uswatch", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "ibkr", name: "盈透证券（IBKR）", sub: "Interactive Brokers · IBKR（持仓）", symbol: "IBKR", asset: "uswatch", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "aapl", name: "苹果（AAPL）", sub: "Apple · AAPL（关注）", symbol: "AAPL", asset: "uswatch", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "tsla", name: "特斯拉（TSLA）", sub: "Tesla · TSLA（关注）", symbol: "TSLA", asset: "uswatch", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "nvda", name: "英伟达（NVDA）", sub: "NVIDIA · NVDA（关注）", symbol: "NVDA", asset: "uswatch", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "uso", name: "原油 ETF（USO）", sub: "United States Oil Fund · USO（WTI 原油 ETF）", symbol: "USO", asset: "us", unit: "美元", decimals: 2, benchmark: "spx" },
+  { key: "lqd", name: "投资级公司债 ETF（LQD）", sub: "iShares iBoxx 投资级公司债 · LQD（与 HYG 对照看信用分层）", symbol: "LQD", asset: "us", unit: "美元", decimals: 2, benchmark: "ief" },
   // CN broad: growth boards
   { key: "chinext", name: "创业板（159915）", sub: "易方达创业板 ETF · 159915.SZ", symbol: "159915.SZ", asset: "cn", unit: "元", decimals: 3, benchmark: "sse" },
   { key: "star50", name: "科创 50（588000）", sub: "华夏科创50 ETF · 588000.SS", symbol: "588000.SS", asset: "cn", unit: "元", decimals: 3, benchmark: "sse" },
+  { key: "sse50", name: "上证 50（510050）", sub: "华夏上证50 ETF · 510050.SS（沪市大盘蓝筹）", symbol: "510050.SS", asset: "cn", unit: "元", decimals: 3, benchmark: "sse" },
+  { key: "a500", name: "中证 A500（563360）", sub: "华泰柏瑞中证A500 ETF · 563360.SS（行业均衡的宽基，2024-09 上市）", symbol: "563360.SS", asset: "cn", unit: "元", decimals: 3, benchmark: "sse" },
   // CN rates-bond ETFs (tradable shadows of the yield curve)
   { key: "bond5y", name: "5 年国债 ETF（511010）", sub: "博时上证5年期国债 ETF · 511010.SS", symbol: "511010.SS", asset: "bondetf", unit: "元", decimals: 2 },
   { key: "bond10y", name: "10 年国债 ETF（511260）", sub: "国泰上证10年期国债 ETF · 511260.SS", symbol: "511260.SS", asset: "bondetf", unit: "元", decimals: 2 },
-  { key: "polbond", name: "7-10 年政金债 ETF（511520）", sub: "富国中债7-10年政策性金融债 ETF · 511520.SS（国开债等政金债代理）", symbol: "511520.SS", asset: "bondetf", unit: "元", decimals: 3, benchmark: "bond10y" },
+  { key: "polbond", name: "7-10 年政金债 ETF（511520）", sub: "富国中债7-10年政策性金融债 ETF · 511520.SS（国开债等政金债代理）", symbol: "511520.SS", asset: "bondetf", unit:  "元", decimals: 3, benchmark: "bond10y" },
+  { key: "bond30y", name: "30 年国债 ETF（511090）", sub: "鹏扬中债-30年期国债 ETF · 511090.SS（超长端，久期最长）", symbol: "511090.SS", asset: "bondetf", unit: "元", decimals: 3, benchmark: "bond10y" },
   // US dividend ETFs (v3 deep-dive: quality / high-yield / growth flavours)
   { key: "schd", name: "红利质量（SCHD）", sub: "Schwab 美国红利股票 ETF · SCHD（现金流+分红质量筛选）", symbol: "SCHD", asset: "usdiv", unit: "美元", decimals: 2, benchmark: "spx", years: 15 },
   { key: "vym", name: "高股息（VYM）", sub: "Vanguard 高股息率 ETF · VYM", symbol: "VYM", asset: "usdiv", unit: "美元", decimals: 2, benchmark: "spx", years: 15 },
@@ -80,6 +92,7 @@ const PRICE_SERIES: PriceCfg[] = [
   { key: "chengtou", name: "城投债 ETF（511220）", sub: "海富通上证城投债 ETF · 511220.SS", symbol: "511220.SS", asset: "credit", unit: "元", decimals: 2, benchmark: "bond10y" },
   { key: "corpbond", name: "公司债 ETF（511030）", sub: "上证公司债 ETF · 511030.SS", symbol: "511030.SS", asset: "credit", unit: "元", decimals: 2, benchmark: "bond10y" },
   { key: "convbond", name: "可转债 ETF（511380）", sub: "博时可转债 ETF · 511380.SS", symbol: "511380.SS", asset: "credit", unit: "元", decimals: 2, benchmark: "bond10y" },
+  { key: "shortnote", name: "短融 ETF（511360）", sub: "海富通中证短融 ETF · 511360.SS（短期限信用债，现金管理影子）", symbol: "511360.SS", asset: "credit", unit: "元", decimals: 3, benchmark: "bond10y" },
   // US sectors: the 11 Select Sector SPDRs
   { key: "sec_xlk", name: "科技（XLK）", sub: "Technology Select Sector SPDR", symbol: "XLK", asset: "ussec", unit: "美元", decimals: 2, benchmark: "spx" },
   { key: "sec_xlc", name: "通信服务（XLC）", sub: "Communication Services Select Sector SPDR", symbol: "XLC", asset: "ussec", unit: "美元", decimals: 2, benchmark: "spx" },
@@ -763,7 +776,7 @@ async function fetchDowMembers(): Promise<{ symbol: string; nameEn: string; sect
 // library) — it never presents the subset as the full index.
 // Runtime caveat (shell-verified 2026-11-19): ishares.com answers this
 // egress with its bot-wall HTML portal page instead of the CSV (the
-// FRED / ChinaMoney egress-block pattern), and Nasdaq's ETF-holdings
+// 美联储经济数据库 / ChinaMoney egress-block pattern), and Nasdaq's ETF-holdings
 // API returns an empty body. The fetcher therefore validates that the
 // response really is the holdings CSV (a "Ticker" header row must be
 // present) and throws otherwise: the stage fails honestly, the market
@@ -1929,7 +1942,7 @@ async function fetchChinaBondCurve(tailFrom?: string | null): Promise<Map<string
 //     month-end date, parsing the standard-tenor table's "10.0y" row.
 // Month-end = the last government-curve date inside each calendar
 // month (the final month is the latest published date, still open).
-// Verified 2026-11-20 against a checked month-end CSV
+// Verified 2026-11-20 against the user's checked month-end CSV
 // (61 points, 2021-11-30 → 2026-11-17): spot-checked legs match to
 // the digit — 2026-11-17 CDB 1.6926 / govt 1.6055 (spread 8.7bp),
 // 2025-01-27 CDB 1.6526, 2021-12-31 CDB 3.0834, 2022-01-30 govt
@@ -2067,7 +2080,7 @@ async function fetchCdbGovSpreadMonthly(tailFrom?: string | null): Promise<Pt[]>
   const stillMissed = ends.filter((g) => !cdbByDate.has(g.date));
   if (stillMissed.length === ends.length) throw new Error(`国开债曲线 ${ends.length} 个月末全部拉取失败`);
   if (!tailFrom && stillMissed.length > 0)
-    throw new Error(`国开债曲线缺 ${stillMissed.length} 个月末（${stillMissed.map((g) => g.date).join("、")}），种子不完整`);
+    throw new Error(`国开债曲线缺 ${stillMissed.length} 个月末（${stillMissed.map((g) => g.date).join("、")}），历史数据不完整`);
   const out: Pt[] = [];
   for (const g of ends) {
     const cdb = cdbByDate.get(g.date);
@@ -2278,25 +2291,18 @@ async function fetchExchangeRepo(tailFrom?: string | null): Promise<Map<string, 
 }
 
 // ---------------------------------------------------------------------------
-// FRED (St. Louis Fed) official API — api.stlouisfed.org/fred/series/
+// 美联储经济数据库 (St. Louis Fed) official API — api.stlouisfed.org/fred/series/
 // observations, authenticated with the API key held in the
 // server_secrets table (written only by the setFredApiKey action,
 // read only inside server actions; never in shipped source or any
-// bundle, never logged, never returned by any action), with the
-// FRED_API_KEY environment variable as fallback (see loadFredApiKey).
-// The old keyless fredgraph.csv channel timed out from this egress on every
+// bundle, never logged, never returned by any action). The old
+// keyless fredgraph.csv channel timed out from this egress on every
 // series and is retired. The Wall-Street layer: real rates,
 // breakeven inflation, HY/IG credit spreads (OAS), term premium,
 // policy rate, financial conditions, consumer sentiment, corporate
 // profits.
 // ---------------------------------------------------------------------------
 
-// FRED / BEA API key 的读取顺序（两者都没有时返回 null，调用方按
-// “密钥未配置”优雅降级——相关卡片诚实消失、失败原因记入刷新日志，
-// 不崩溃、不发起无 key 的请求）：
-//   1. server_secrets 表（setFredApiKey / setBeaApiKey 动作写入，首选）；
-//   2. 环境变量 FRED_API_KEY / BEA_API_KEY（.env，见 .env.example）。
-// 密钥永远不进源码、不进日志、不进任何动作返回值。
 async function loadFredApiKey(ctx: Ctx): Promise<string | null> {
   const db = ctx.db<typeof schema>();
   const rows = await db
@@ -2305,16 +2311,13 @@ async function loadFredApiKey(ctx: Ctx): Promise<string | null> {
     .where(eq(schema.serverSecrets.name, "fred_api_key"))
     .limit(1);
   const v = rows[0]?.value.trim();
-  if (v) return v;
-  const env = process.env.FRED_API_KEY?.trim();
-  return env ? env : null;
+  return v ? v : null;
 }
 
 // BEA (Bureau of Economic Analysis) API key — same storage discipline
-// as the FRED key: server_secrets table, written only by the
+// as the 美联储经济数据库 key: server_secrets table, written only by the
 // setBeaApiKey action, read only inside server actions, never in
-// shipped source or any bundle, never logged, never returned;
-// BEA_API_KEY environment variable is the fallback (see loadBeaApiKey).
+// shipped source or any bundle, never logged, never returned.
 async function loadBeaApiKey(ctx: Ctx): Promise<string | null> {
   const db = ctx.db<typeof schema>();
   const rows = await db
@@ -2323,9 +2326,7 @@ async function loadBeaApiKey(ctx: Ctx): Promise<string | null> {
     .where(eq(schema.serverSecrets.name, "bea_api_key"))
     .limit(1);
   const v = rows[0]?.value.trim();
-  if (v) return v;
-  const env = process.env.BEA_API_KEY?.trim();
-  return env ? env : null;
+  return v ? v : null;
 }
 
 const FRED_SERIES: { key: string; id: string; cosd: string }[] = [
@@ -2342,23 +2343,26 @@ const FRED_SERIES: { key: string; id: string; cosd: string }[] = [
   { key: "fredusd", id: "DTWEXBGS", cosd: "2010-01-01" }, // broad trade-weighted USD index
   // Monthly macro data series for the 宏观 page (YoY computed at read time
   // from the stored index levels; the unemployment rate is stored as-is).
-  // CPIAUCNS / UNRATE are FRED's republications of BLS series CUUR0000SA0 /
+  // CPIAUCNS / UNRATE are 美联储经济数据库's republications of BLS series CUUR0000SA0 /
   // LNS14000000 — fetchBlsMacro supplies the same keys from the primary
-  // publisher and wins; FRED fills. PCEPILFE (BEA core PCE price index)
-  // has no keyless official channel besides FRED.
+  // publisher and wins; 美联储经济数据库 fills. PCEPILFE (BEA core PCE price index)
+  // has no keyless official channel besides 美联储经济数据库.
   { key: "fredcpi", id: "CPIAUCNS", cosd: "2000-01-01" }, // CPI-U NSA index (monthly)
   { key: "fredunrate", id: "UNRATE", cosd: "2000-01-01" }, // unemployment rate % (monthly)
   { key: "fredpce", id: "PCEPILFE", cosd: "2000-01-01" }, // core PCE price index (monthly)
+  { key: "fredcorecpi", id: "CPILFESL", cosd: "2000-01-01" }, // core CPI SA index (monthly; BLS CUSR0000SA0L1E primary)
+  { key: "fredpayems", id: "PAYEMS", cosd: "2000-01-01" }, // nonfarm payroll level, thousands SA (monthly; BLS CES0000000001 primary)
+  { key: "fredicsa", id: "ICSA", cosd: "2000-01-01" }, // initial jobless claims SA, persons (weekly)
 ];
 
 async function fetchFredApi(s: (typeof FRED_SERIES)[number], timeoutMs: number, apiKey: string, cosdOverride?: string | null): Promise<Pt[]> {
-  // Official FRED API (series/observations, JSON). observation_start
+  // Official 美联储经济数据库 API (series/observations, JSON). observation_start
   // keeps the old cosd / fredTails tail semantics: a seeded series only
   // re-pulls its tail window, an unseeded one backfills from cosd.
   // Pages with offset while a full page comes back (limit = 100000 is
   // the API maximum; the longest stored series is ~5.5k points, so in
   // practice one page suffices). Missing observations arrive as "."
-  // and are skipped. The key travels in the query string — the FRED
+  // and are skipped. The key travels in the query string — the 美联储经济数据库
   // API's only supported credential transport (no header auth exists);
   // it is never copied into any error text or log line.
   const start = cosdOverride ?? s.cosd;
@@ -2367,7 +2371,7 @@ async function fetchFredApi(s: (typeof FRED_SERIES)[number], timeoutMs: number, 
   for (let offset = 0; ; offset += LIMIT) {
     const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${s.id}&api_key=${apiKey}&file_type=json&observation_start=${start}&sort_order=asc&limit=${LIMIT}&offset=${offset}`;
     const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) throw new Error(`FRED API HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`美联储经济数据库 API HTTP ${res.status}`);
     const body = (await res.json()) as { observations?: { date?: string; value?: string }[] };
     const obs = body.observations ?? [];
     for (const o of obs) {
@@ -2382,7 +2386,7 @@ async function fetchFredApi(s: (typeof FRED_SERIES)[number], timeoutMs: number, 
 }
 
 async function fetchFred(tailByKey: Map<string, string> | undefined, apiKey: string | null): Promise<{ map: Map<string, Pt[]>; failures: string[] }> {
-  // FRED's official API with the server-held key (verified live
+  // 美联储经济数据库's official API with the server-held key (verified live
   // 2026-11-21: all 14 series answer in ~1–2 s each). The two-attempt
   // posture is kept from the fredgraph era so a transient API/network
   // failure still gets a second chance with a longer timeout. All
@@ -2395,7 +2399,7 @@ async function fetchFred(tailByKey: Map<string, string> | undefined, apiKey: str
   // whole layer reports the real reason per series instead of
   // attempting keyless calls the API would only reject.
   if (!apiKey) {
-    return { map: new Map<string, Pt[]>(), failures: FRED_SERIES.map((s) => `${s.id}（FRED API 密钥未配置）`) };
+    return { map: new Map<string, Pt[]>(), failures: FRED_SERIES.map((s) => `${s.id}（美联储经济数据库密钥未配置）`) };
   }
   const map = new Map<string, Pt[]>();
   const failures: string[] = [];
@@ -2416,19 +2420,19 @@ async function fetchFred(tailByKey: Map<string, string> | undefined, apiKey: str
     failures.push(`${s.id}（${errs.join("，")}）`);
   };
   await Promise.all(FRED_SERIES.map((s) => fetchOne(s)));
-  if (map.size === 0) throw new Error(`FRED 全部序列拉取失败（${failures.join("，")}）`);
+  if (map.size === 0) throw new Error(`美联储经济数据库 全部序列拉取失败（${failures.join("，")}）`);
   return { map, failures };
 }
 
 // ---------------------------------------------------------------------------
 // BEA direct (apps.bea.gov/api/data) — corporate profits, NIPA Table
 // 1.12 (T11200), LineNumber 45 "Profits after tax (without IVA and
-// CCAdj)". This is the authoritative publisher of the series FRED
-// republishes as CP: verified 2026-11-21 to agree with FRED CP to the
+// CCAdj)". This is the authoritative publisher of the series 美联储经济数据库
+// republishes as CP: verified 2026-11-21 to agree with 美联储经济数据库 CP to the
 // digit every quarter (2026Q1 3948.352, 2026Q2 4279.937 $bn). Values
 // arrive in $ millions with thousands separators → strip commas,
 // divide by 1000 → $bn; TimePeriod "2026Q2" maps to the quarter-start
-// date, the same convention as FRED CP. Authenticated with the API
+// date, the same convention as 美联储经济数据库 CP. Authenticated with the API
 // key held in server_secrets (setBeaApiKey); the key travels in the
 // query string — the BEA API's only credential transport — and is
 // never copied into any error text or log line.
@@ -2468,7 +2472,7 @@ async function fetchBeaProfits(fullBackfill: boolean, apiKey: string | null): Pr
   // Same two-attempt posture as fetchFred (12 s, then 20 s). Every
   // failure leaves as one styled line that names the leg without the
   // key or the request URL.
-  if (!apiKey) throw new Error("BEA 企业利润（NIPA T11200 line 45）（BEA API 密钥未配置）");
+  if (!apiKey) throw new Error("美国企业利润（BEA 密钥未配置）");
   const errs: string[] = [];
   for (const [attempt, timeoutMs] of [[1, 12000], [2, 20000]] as const) {
     try {
@@ -2486,7 +2490,7 @@ async function fetchBeaProfits(fullBackfill: boolean, apiKey: string | null): Pr
  *  the chronicle_data KV under "_cp_source" (same pattern as
  *  "_margin_meta") so the corporate-profits card labels the source
  *  that landed, never a static claim. Defaults to "fred": everything
- *  stored before the BEA leg existed came through FRED. */
+ *  stored before the BEA leg existed came through 美联储经济数据库. */
 async function readCpSource(ctx: Ctx): Promise<"bea" | "fred"> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.chronicleData).where(eq(schema.chronicleData.key, "_cp_source"));
@@ -2509,7 +2513,7 @@ async function writeCpSource(ctx: Ctx, source: "bea" | "fred"): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Official-source substitutes for the FRED series the worker egress can't
+// Official-source substitutes for the 美联储经济数据库 series the worker egress can't
 // reach (user rule, 2026-11-19: when a source is unreachable, switch only
 // to authoritative official channels — Treasury / NY Fed / Fed / BLS /
 // BEA — and label the actual source on the page; never patch together
@@ -2520,7 +2524,7 @@ async function writeCpSource(ctx: Ctx, source: "bea" | "fred"): Promise<void> {
 //     T10YIE is nominal − real by definition, so these are the primary
 //     source, not a proxy.
 //   · Policy rate: NY Fed's official EFFR API (markets.newyorkfed.org) —
-//     the effective federal funds rate FRED's DFF republishes.
+//     the effective federal funds rate 美联储经济数据库's DFF republishes.
 // ---------------------------------------------------------------------------
 
 function parseTreasuryCurvePage(html: string): { date: string; y5: number; y10: number }[] {
@@ -2581,24 +2585,30 @@ async function fetchTreasuryCurves(fullBackfill: boolean): Promise<Map<string, P
   if (real.size < 20) throw new Error(`财政部实际收益率曲线数据不足（${real.size} 天，页面失败 ${jobErrors} 个）`);
   const map = new Map<string, Pt[]>();
   const real10: Pt[] = [];
+  const real5: Pt[] = [];
   const be10: Pt[] = [];
+  const be5spot: Pt[] = [];
   const be5f: Pt[] = [];
   for (const date of [...real.keys()].sort()) {
     const r = real.get(date);
     const n = nominal.get(date);
     if (!r) continue;
     real10.push({ date, value: r.y10, volume: null });
+    real5.push({ date, value: r.y5, volume: null });
     if (n) {
       const b10 = n.y10 - r.y10;
       const b5 = n.y5 - r.y5;
       be10.push({ date, value: b10, volume: null });
+      be5spot.push({ date, value: b5, volume: null });
       // 5y5y forward breakeven from the two spot breakevens.
       const fwd = (Math.pow(Math.pow(1 + b10 / 100, 10) / Math.pow(1 + b5 / 100, 5), 1 / 5) - 1) * 100;
       if (Number.isFinite(fwd)) be5f.push({ date, value: fwd, volume: null });
     }
   }
   map.set("fredreal10", real10);
+  if (real5.length >= 20) map.set("fredreal5", real5);
   if (be10.length >= 20) map.set("fredbe10", be10);
+  if (be5spot.length >= 20) map.set("fredbe5spot", be5spot);
   if (be5f.length >= 20) map.set("fredbe5", be5f);
   return map;
 }
@@ -2625,7 +2635,7 @@ async function fetchEffr(tailFrom?: string | null): Promise<Map<string, Pt[]>> {
 
 // ---------------------------------------------------------------------------
 // Second wave of official-source switches (2026-11-19, same user rule) for
-// the series FRED alone used to carry:
+// the series 美联储经济数据库 alone used to carry:
 //   · Term premium: NY Fed's own ACM (Adrian–Crump–Moench) estimates file,
 //     published only as a legacy .xls (BIFF8) — parsed in-process below.
 //   · Financial conditions: Chicago Fed's own NFCI file — the old
@@ -2636,9 +2646,9 @@ async function fetchEffr(tailFrom?: string | null): Promise<Map<string, Pt[]>> {
 //     freshness guard still rejects any stale tail (see fetchNfci).
 //   · Consumer sentiment: University of Michigan Surveys of Consumers' own
 //     ICS table CSV (the primary publisher of UMCSENT).
-// Still FRED-only after this wave (no reachable official programmatic
+// Still 美联储经济数据库-only after this wave (no reachable official programmatic
 // channel, verified 2026-11-19): HY/IG OAS (ICE BofA proprietary index,
-// FRED is its only free distribution), corporate profits (BEA's bulk
+// 美联储经济数据库 is its only free distribution), corporate profits (BEA's bulk
 // files bounce to the apps.bea.gov homepage from this egress and the BEA
 // API needs a registered key), broad USD (the Fed's H.10 summary pages
 // expose only the real monthly index as tables; no daily nominal file).
@@ -3075,8 +3085,8 @@ async function fetchNfci(): Promise<Map<string, Pt[]>> {
   // a frozen snapshot (it ends 2016-09-16 — verified 2026-11-19).
   // A stale file must never pose as current data, so an old tail
   // rejects the whole series and NFCI falls back to the honest
-  // FRED-only gap until either the API file resumes updating or
-  // FRED's egress recovers.
+  // 美联储经济数据库-only gap until either the API file resumes updating or
+  // 美联储经济数据库's egress recovers.
   const lastNfci = pts[pts.length - 1];
   if (!lastNfci || Date.now() - new Date(`${lastNfci.date}T00:00:00Z`).getTime() > 45 * 86400000) {
     throw new Error(`芝加哥联储 NFCI 静态文件停更于 ${lastNfci?.date ?? "未知"}，弃用`);
@@ -3144,14 +3154,14 @@ async function fetchOfficialMacroExtras(tailFrom?: string | null): Promise<{ map
 }
 
 /** US Bureau of Labor Statistics public API (no key) — the primary
- *  publisher of the CPI and the unemployment rate (FRED's CPIAUCNS /
+ *  publisher of the CPI and the unemployment rate (美联储经济数据库's CPIAUCNS /
  *  UNRATE are republications of these exact BLS series, so this is the
  *  original source, not a proxy). Unregistered queries are capped at a
  *  10-year span per call and silently clamp an over-wide range to its
  *  FIRST 10 years (verified 2026-11-19), so a full seed fetches 10-year
  *  windows from 2000; an incremental run only needs the newest window —
  *  the store replaces just that window and history persists. Points are
- *  dated to the 1st of the data month, matching FRED's convention. */
+ *  dated to the 1st of the data month, matching 美联储经济数据库's convention. */
 async function fetchBlsMacro(tailFromDate?: string | null): Promise<Map<string, Pt[]>> {
   const thisYear = new Date().getFullYear();
   const windows: [number, number][] = [];
@@ -3184,12 +3194,19 @@ async function fetchBlsMacro(tailFromDate?: string | null): Promise<Map<string, 
       .map(([date, value]) => ({ date, value, volume: null }))
       .sort((a, b) => (a.date < b.date ? -1 : 1));
   };
-  const [cpi, unrate] = await Promise.all([fetchSeries("CUUR0000SA0"), fetchSeries("LNS14000000")]);
+  const [cpi, unrate, coreCpi, payroll] = await Promise.all([
+    fetchSeries("CUUR0000SA0"),
+    fetchSeries("LNS14000000"),
+    fetchSeries("CUSR0000SA0L1E"),
+    fetchSeries("CES0000000001"),
+  ]);
   if (cpi.length < 100) throw new Error(`BLS CPI 数据不足（${cpi.length}）`);
   if (unrate.length < 100) throw new Error(`BLS 失业率数据不足（${unrate.length}）`);
+  if (coreCpi.length < 100) throw new Error(`BLS 核心 CPI 数据不足（${coreCpi.length}）`);
+  if (payroll.length < 100) throw new Error(`BLS 非农就业数据不足（${payroll.length}）`);
   // Freshness guard (same style as the other official fetchers): a
   // frozen or lagging feed must never pose as current monthly data.
-  for (const [label, pts] of [["CPI", cpi], ["失业率", unrate]] as const) {
+  for (const [label, pts] of [["CPI", cpi], ["失业率", unrate], ["核心 CPI", coreCpi], ["非农就业", payroll]] as const) {
     const last = pts[pts.length - 1];
     if (!last || Date.now() - new Date(`${last.date}T00:00:00Z`).getTime() > 150 * 86400000) {
       throw new Error(`BLS ${label} 数据停更于 ${last?.date ?? "未知"}，弃用`);
@@ -3198,6 +3215,8 @@ async function fetchBlsMacro(tailFromDate?: string | null): Promise<Map<string, 
   const map = new Map<string, Pt[]>();
   map.set("fredcpi", cpi);
   map.set("fredunrate", unrate);
+  map.set("fredcorecpi", coreCpi);
+  map.set("fredpayems", payroll);
   return map;
 }
 
@@ -3257,43 +3276,56 @@ async function fetchMargin(tailFrom?: string | null): Promise<Map<string, Pt[]>>
  *  rows of this same report now carry NET_DEAL_AMT = null) — southbound is
  *  still disclosed by HKEX every trading day; null rows are skipped. */
 async function fetchSouthbound(tailFrom?: string | null): Promise<Map<string, Pt[]>> {
-  const fetchPage = async (page: number): Promise<Record<string, unknown>[]> => {
-    const url = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_MUTUAL_DEAL_HISTORY&columns=ALL&pageNumber=${page}&pageSize=500&sortColumns=TRADE_DATE&sortTypes=-1&source=WEB&client=WEB&filter=(MUTUAL_TYPE=%22006%22)`;
-    const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(20000) });
-    if (!res.ok) throw new Error(`Eastmoney 南向资金 HTTP ${res.status}`);
-    const json = (await res.json()) as { result?: { data?: Record<string, unknown>[] } };
-    return json.result?.data ?? [];
-  };
-  let pages: Record<string, unknown>[][];
-  if (tailFrom) {
-    pages = [];
-    for (let page = 1; page <= 5; page++) {
-      const part = await fetchPage(page);
-      pages.push(part);
-      const oldest = part.reduce((a, r) => {
-        const d = typeof r["TRADE_DATE"] === "string" ? (r["TRADE_DATE"] as string).slice(0, 10) : a;
-        return d < a ? d : a;
-      }, "9999-12-31");
-      if (part.length < 500 || oldest < tailFrom) break;
+  // v2.9: the same report's 002 （沪 leg) and 004 （深 leg) rows are
+  // stored alongside the 006 total, so the HK page can show the two
+  // channels separately instead of only their sum.
+  const legs: { type: string; key: string }[] = [
+    { type: "006", key: "southbound" },
+    { type: "002", key: "southboundSh" },
+    { type: "004", key: "southboundSz" },
+  ];
+  const fetchLeg = async (type: string): Promise<Pt[]> => {
+    const fetchPage = async (page: number): Promise<Record<string, unknown>[]> => {
+      const url = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_MUTUAL_DEAL_HISTORY&columns=ALL&pageNumber=${page}&pageSize=500&sortColumns=TRADE_DATE&sortTypes=-1&source=WEB&client=WEB&filter=(MUTUAL_TYPE=%22${type}%22)`;
+      const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(20000) });
+      if (!res.ok) throw new Error(`Eastmoney 南向资金 HTTP ${res.status}`);
+      const json = (await res.json()) as { result?: { data?: Record<string, unknown>[] } };
+      return json.result?.data ?? [];
+    };
+    let pages: Record<string, unknown>[][];
+    if (tailFrom) {
+      pages = [];
+      for (let page = 1; page <= 5; page++) {
+        const part = await fetchPage(page);
+        pages.push(part);
+        const oldest = part.reduce((a, r) => {
+          const d = typeof r["TRADE_DATE"] === "string" ? (r["TRADE_DATE"] as string).slice(0, 10) : a;
+          return d < a ? d : a;
+        }, "9999-12-31");
+        if (part.length < 500 || oldest < tailFrom) break;
+      }
+    } else {
+      pages = await Promise.all([1, 2, 3, 4, 5].map((page) => fetchPage(page)));
     }
-  } else {
-    pages = await Promise.all([1, 2, 3, 4, 5].map((page) => fetchPage(page)));
-  }
-  const rows: Record<string, unknown>[] = pages.flat();
-  if (rows.length === 0) throw new Error("Eastmoney 南向资金结构变化");
-  const pts: Pt[] = [];
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const r = rows[i];
-    if (!r) continue;
-    const dateRaw = r["TRADE_DATE"];
-    if (typeof dateRaw !== "string") continue;
-    const net = numOrNull(r["NET_DEAL_AMT"]);
-    if (net === null) continue;
-    pts.push({ date: dateRaw.slice(0, 10), value: Math.round(net) / 100, volume: null });
-  }
-  if (pts.length === 0) throw new Error("Eastmoney 南向资金无净买入数据");
+    const rows: Record<string, unknown>[] = pages.flat();
+    const pts: Pt[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i];
+      if (!r) continue;
+      const dateRaw = r["TRADE_DATE"];
+      if (typeof dateRaw !== "string") continue;
+      const net = numOrNull(r["NET_DEAL_AMT"]);
+      if (net === null) continue;
+      pts.push({ date: dateRaw.slice(0, 10), value: Math.round(net) / 100, volume: null });
+    }
+    return pts;
+  };
   const map = new Map<string, Pt[]>();
-  map.set("southbound", pts);
+  for (const leg of legs) {
+    const pts = await fetchLeg(leg.type);
+    if (leg.key === "southbound" && pts.length === 0) throw new Error("Eastmoney 南向资金无净买入数据");
+    if (pts.length > 0) map.set(leg.key, pts);
+  }
   return map;
 }
 
@@ -3314,12 +3346,12 @@ async function fetchSouthbound(tailFrom?: string | null): Promise<Map<string, Pt
 // the legacy `margin` / `marginfin` series keep that older caliber and
 // are NOT touched by this module).
 // US: FINRA Margin Statistics — monthly, ~1 month lag, $ millions.
-// Full history (1997-01 →) comes from the official xlsx, which FINRA
-// updates in place at a fixed URL. When the xlsx cannot be fetched and
+// Full history (1997-01 →) comes from the official 官方历史文件, which FINRA
+// updates in place at a fixed URL. When the 官方历史文件 cannot be fetched and
 // nothing is stored yet, the stage seeds the 13 most recent months
 // exactly as printed on FINRA's statistics page (verified 2026-11-20)
 // and flags the history incomplete: full-history percentiles stay off
-// until the xlsx lands. Values are stored in 亿元 (CN) / $ millions
+// until the 官方历史文件 lands. Values are stored in 亿元 (CN) / $ millions
 // (FINRA, the source's own unit).
 // ---------------------------------------------------------------------------
 
@@ -3505,7 +3537,7 @@ async function fetchEastmoneyMarginMarket(scdm: string, tailFrom: string | null)
   return rows;
 }
 
-// --- FINRA margin statistics: the download + xlsx parse need
+// --- FINRA margin statistics: the download + 官方历史文件 parse need
 // node:zlib (zip inflate), so they live in server/src/privileged.ts
 // behind the fetchFinraMargin contract; the stage calls
 // ctx.executePrivileged and gets plain rows back. ---
@@ -3515,7 +3547,7 @@ type FinraRow = { month: string; debt: number; cash: number | null; marginCredit
 /** The 13 most recent months exactly as printed in the table on
  *  FINRA's margin statistics page (verified 2026-11-20; $ millions:
  *  debit balances / free credit in cash accounts / free credit in
- *  margin accounts). Seed-only fallback for when the xlsx cannot be
+ *  margin accounts). Seed-only fallback for when the 官方历史文件 cannot be
  *  fetched — the dashboard and the U1 signal flag the history as
  *  incomplete and never compute a full-history percentile from it. */
 const FINRA_PAGE_SEED: FinraRow[] = [
@@ -3537,7 +3569,7 @@ const FINRA_PAGE_SEED: FinraRow[] = [
 /** Margin-module provenance marker, kept in the chronicle_data KV
  *  table under a "_" key (same pattern as its "_manifest" row): which
  *  source the SZ leg actually landed from, and whether the FINRA
- *  history on file is the full xlsx history or the page seed. The
+ *  history on file is the full 官方历史文件 history or the page seed. The
  *  dashboard reads it to label sources honestly. */
 async function readMarginMeta(ctx: Ctx): Promise<{ szSource: string; finraFull: boolean }> {
   const db = ctx.db<typeof schema>();
@@ -3855,7 +3887,7 @@ async function fetchCsiDivYieldOne(code: string, key: string, label: string): Pr
 //     (SPDJI site 403 from this network; GuruFocus Cloudflare-403).
 //     Weekly accumulation from Yahoo quote trailingPE started
 //     2026-11-20 (part 2, §4): cadence "周度", percentile once the
-//     stored sample reaches 8. Until then the cards show 积累中,
+//     stored sample reaches 8. Until then the cards show 样本积累中,
 //     labelled as Yahoo current prints, not an official series.
 //   Danjuan's valuation list was tested as a cross-check (its current
 //     prints sit within a few percent of CSI's) but its history
@@ -4133,6 +4165,153 @@ async function fetchSiblisNdxAnnual(tail: string | null): Promise<Pt[]> {
     throw new Error(`Siblis 纳指 PE 年度表结构变化（首点 ${first?.date}/${first?.value}，末点 ${last?.date}/${last?.value}）`);
   }
   return tail ? pts.filter((p) => p.date >= tail) : pts;
+}
+
+// ---------------------------------------------------------------------------
+// 板块估值 (v126): the 11 S&P 500 GICS sectors, in the Siblis page's own
+// order (current TTM PE descending). `en` is the sector name exactly as
+// Siblis prints it — the refresh parser matches on it, and the record
+// action's rows key off `key` (the SPDR ticker, lower case).
+// ---------------------------------------------------------------------------
+
+const SECTOR_VAL_DEFS: { key: string; name: string; short: string; en: string }[] = [
+  { key: "xlre", name: "房地产", short: "房地产", en: "Real Estate" },
+  { key: "xlk", name: "信息技术", short: "科技", en: "Information Technology" },
+  { key: "xli", name: "工业", short: "工业", en: "Industrials" },
+  { key: "xlv", name: "医疗保健", short: "医疗", en: "Health Care" },
+  { key: "xlp", name: "必需消费", short: "必需消费", en: "Consumer Staples" },
+  { key: "xly", name: "可选消费", short: "可选消费", en: "Consumer Discretionary" },
+  { key: "xlb", name: "原材料", short: "原材料", en: "Materials" },
+  { key: "xle", name: "能源", short: "能源", en: "Energy" },
+  { key: "xlu", name: "公用事业", short: "公用事业", en: "Utilities" },
+  { key: "xlf", name: "金融", short: "金融", en: "Financials" },
+  { key: "xlc", name: "通讯服务", short: "通讯", en: "Communication Services" },
+];
+
+
+type SiblisSectorMonthly = {
+  sectorKey: string;
+  trailingPe: number;
+  forwardPeSiblis: number;
+  impliedGrowth: number | null;
+  growth1y: number | null;
+  growth3y: number | null;
+  growth5y: number | null;
+};
+type SiblisSectorYearend = { sectorKey: string; date: string; trailingPe: number | null };
+
+/** Siblis Research sector PE & earnings page (verified live
+ *  2026-11-25): https://siblisresearch.com/data/sector-pe-earnings/
+ *  is static HTML with 4 tables. Table "U.S. sectors" (header carries
+ *  Trailing P/E + Implied) holds the current month-end row per sector:
+ *  TTM PE / forward PE / implied growth / 1y / 3y p.a. / 5y p.a.
+ *  earnings growth. The "Historical trailing P/E" table (header row
+ *  starts with "Month" and names all 11 sectors) holds Dec year-end
+ *  TTM PEs 2016 → 2025 plus the current month; negative prints appear
+ *  as the literal text "Negative" (Energy 2016 / 2020) and are
+ *  returned as null. The snapshot month comes from the page's own
+ *  "Month-end Oct 2026" line; the stored date is that month's last
+ *  day. Any structural surprise throws — the caller keeps old data.
+ *  One source per series by the user's rule: nothing from Duality
+ *  Research / vcpscanner / algodip / Yahoo is ever parsed here. */
+async function fetchSiblisSectorPage(): Promise<{
+  monthEnd: string;
+  monthLabel: string;
+  monthly: SiblisSectorMonthly[];
+  yearend: SiblisSectorYearend[];
+}> {
+  const res = await fetch("https://siblisresearch.com/data/sector-pe-earnings/", {
+    headers: { "User-Agent": "Mozilla/5.0" },
+    signal: AbortSignal.timeout(60000),
+  });
+  if (!res.ok) throw new Error(`Siblis 板块估值 HTTP ${res.status}`);
+  const html = await res.text();
+  const months: Record<string, string> = { Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06", Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12" };
+  const mm = html.match(/Month-end\s+([A-Za-z]{3})\s+(\d{4})/);
+  const mon = mm ? months[mm[1] as string] : undefined;
+  const year = mm ? Number(mm[2]) : NaN;
+  if (!mm || !mon || !Number.isFinite(year)) throw new Error("Siblis 板块估值页面结构变化（未找到 Month-end 标注）");
+  const lastDay = new Date(Date.UTC(year, Number(mon), 0)).getUTCDate();
+  const monthEnd = `${year}-${mon}-${String(lastDay).padStart(2, "0")}`;
+  const monthLabel = `${year} 年 ${Number(mon)} 月`;
+  const cellText = (raw: string): string =>
+    raw
+      .replace(/<[^>]+>/g, "")
+      .replace(/&mdash;/gi, "—")
+      .replace(/&amp;/gi, "&")
+      .replace(/−/g, "-")
+      .trim();
+  const tableCells = (table: string): string[][] =>
+    [...table.matchAll(/<tr[\s\S]*?<\/tr>/gi)].map((r) =>
+      [...r[0].matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((c) => cellText(c[1] ?? "")),
+    );
+  const tables = [...html.matchAll(/<table[\s\S]*?<\/table>/gi)].map((m) => m[0]);
+  // Current-month table: header mentions both Trailing P/E and Implied.
+  const curTable = tables.find((t) => /Trailing P\/E/i.test(t) && /Implied/i.test(t));
+  if (!curTable) throw new Error("Siblis 板块估值页面结构变化（未找到当月板块表）");
+  const parsePe = (s: string | undefined): number | null => {
+    const v = Number((s ?? "").replace(/,/g, ""));
+    return Number.isFinite(v) && v >= 3 && v <= 80 ? Math.round(v * 100) / 100 : null;
+  };
+  const parsePct = (s: string | undefined): number | null => {
+    const v = Number((s ?? "").replace(/%/g, "").replace(/\+/g, "").replace(/,/g, ""));
+    return Number.isFinite(v) && v >= -100 && v <= 500 ? Math.round(v * 10) / 10 : null;
+  };
+  const monthly: SiblisSectorMonthly[] = [];
+  for (const cells of tableCells(curTable)) {
+    if (cells.length < 7) continue;
+    // The Real Estate name cell carries a footnote suffix ("Real
+    // EstateP/E is a poor measure here — see note"), so match on the
+    // English name as a prefix, longest first to stay unambiguous.
+    const def = [...SECTOR_VAL_DEFS]
+      .sort((a, b) => b.en.length - a.en.length)
+      .find((d) => (cells[0] ?? "").toLowerCase().startsWith(d.en.toLowerCase()));
+    if (!def) continue;
+    const trailingPe = parsePe(cells[1]);
+    const forwardPeSiblis = parsePe(cells[2]);
+    if (trailingPe === null || forwardPeSiblis === null) {
+      throw new Error(`Siblis 板块估值当月表解析异常（${def.en} 的 TTM/前瞻 PE 不是数字）`);
+    }
+    monthly.push({
+      sectorKey: def.key,
+      trailingPe,
+      forwardPeSiblis,
+      impliedGrowth: parsePct(cells[3]),
+      growth1y: parsePct(cells[4]),
+      growth3y: parsePct(cells[5]),
+      growth5y: parsePct(cells[6]),
+    });
+  }
+  if (monthly.length !== 11) throw new Error(`Siblis 板块估值当月表板块数异常（${monthly.length}/11）`);
+  // Historical table: header row starts with "Month" and names sectors.
+  const histTable = tables.find((t) => {
+    const head = t.match(/<tr[\s\S]*?<\/tr>/i)?.[0] ?? "";
+    return /^[\s\S]*?Month/i.test(head.replace(/<[^>]+>/g, " ")) && /Real Estate/i.test(head);
+  });
+  if (!histTable) throw new Error("Siblis 板块估值页面结构变化（未找到历史 TTM PE 表）");
+  const histRows = tableCells(histTable);
+  const header = histRows[0] ?? [];
+  const colKey: (string | null)[] = header.map((h) => SECTOR_VAL_DEFS.find((d) => d.en === h)?.key ?? null);
+  const yearend: SiblisSectorYearend[] = [];
+  for (const cells of histRows.slice(1)) {
+    const ym = (cells[0] ?? "").match(/^(\d{4}) Dec$/);
+    if (!ym) continue; // the current-month row ("Oct 2026") is the monthly snapshot, not a year-end
+    const date = `${ym[1]}-12-31`;
+    for (let ci = 1; ci < cells.length; ci++) {
+      const key = colKey[ci];
+      if (!key) continue;
+      const raw = cells[ci] ?? "";
+      if (/^negative$/i.test(raw)) {
+        yearend.push({ sectorKey: key, date, trailingPe: null });
+        continue;
+      }
+      const v = parsePe(raw);
+      if (v === null) throw new Error(`Siblis 板块估值年终表解析异常（${date} 第 ${ci} 列「${raw}」）`);
+      yearend.push({ sectorKey: key, date, trailingPe: v });
+    }
+  }
+  if (yearend.length < 88) throw new Error(`Siblis 板块估值年终行不足（${yearend.length}）`);
+  return { monthEnd, monthLabel, monthly, yearend };
 }
 
 type PeHistStats = { current: number; percentile: number; median: number; n: number; firstDate: string; lastDate: string; cadence: string; source: string };
@@ -4887,21 +5066,146 @@ type HistStats = {
   // lens (see labelFor's comment): low percentile = corresponding bond
   // expensive, high percentile = corresponding bond cheap.
   invert: boolean;
+  // Data-quality caveat for this sample (future points excluded / suspected
+  // bad ticks); "" when the sample looks clean. Display-only.
+  quality: string;
 };
+
+// ---------------------------------------------------------------------------
+// Data-quality / consistency helpers (v2.3). Display-only annotations: these
+// never change a stored value or a computed statistic's口径 — future-dated
+// points are excluded from histStats (they cannot be real closes yet) and
+// everything else is labelled 存疑 for the card to show.
+// ---------------------------------------------------------------------------
+
+let bjTodayMemo = { at: 0, day: "" };
+function bjTodayCached(): string {
+  const now = Date.now();
+  if (now - bjTodayMemo.at > 60_000) bjTodayMemo = { at: now, day: bjToday() };
+  return bjTodayMemo.day;
+}
+
+/** Calendar days from `date` (YYYY-MM-DD) to today in Beijing; null when
+ *  the date is empty/unparseable. Negative = future-dated. */
+function staleDaysFor(date: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  return daysBetween(date, bjTodayCached());
+}
+
+/** Anomaly notes for one series: future-dated points and single-day
+ *  >50% jumps that revert to near the pre-jump level the next day
+ *  (classic bad-tick shape; a real crash does not round-trip overnight). */
+function anomalyNotes(dates: string[], values: number[], opts: { spikes?: boolean } = {}): string {
+  const notes: string[] = [];
+  const today = bjTodayCached();
+  const future = dates.filter((d) => d > today);
+  if (future.length > 0) {
+    notes.push(`存疑：含 ${future.length} 个未来日期点（最晚 ${future[future.length - 1]}），已从历史统计中剔除`);
+  }
+  if (opts.spikes !== false) {
+    let spikes = 0;
+    let firstSpike = "";
+    for (let i = 1; i + 1 < values.length; i++) {
+      const a = values[i - 1] ?? 0;
+      const b = values[i] ?? 0;
+      const c = values[i + 1] ?? 0;
+      if (a > 0 && b > 0 && c > 0 && Math.abs(b / a - 1) > 0.5 && Math.abs(c / a - 1) < 0.1) {
+        spikes++;
+        if (!firstSpike) firstSpike = dates[i] ?? "";
+      }
+    }
+    if (spikes > 0) {
+      notes.push(`存疑：${spikes} 处单日跳变超 50% 且次日回到原水平附近（首处 ${firstSpike}），疑似坏点，历史极值/百分位请谨慎看`);
+    }
+  }
+  return notes.join("；");
+}
+
+/** Known口径 caveats by instrument key, stated honestly where the stored
+ *  history's adjustment basis could not be verified. Values are NOT
+ *  corrected — the note is the whole fix until the source is re-checked. */
+const KNOWN_DATA_NOTES: Record<string, string> = {
+  // 511520 = polbond （富国中债7-10年政金债 ETF）, NOT bond10y (511260).
+  polbond: "口径存疑：511520 历史最低价 1.000 疑为未复权价（分红/拆分未做复权调整），历史极值与长周期涨跌仅供参考，数值未做修正",
+  vix9d: "口径存疑：VIX9D 历史最低值异常低，疑为数据源早期样本/口径问题，历史极值仅供参考，数值未做修正",
+};
+
+function qualityNoteFor(key: string, dates: string[], values: number[]): string {
+  return [KNOWN_DATA_NOTES[key] ?? "", anomalyNotes(dates, values)].filter(Boolean).join("；");
+}
+
+/** Chinese attribution for a raw refresh error, "" when unrecognised. */
+function errorCategory(msg: string): string {
+  if (/timeout|timed out|ETIMEDOUT|超时/i.test(msg)) return "网络超时";
+  if (/fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|network|socket/i.test(msg)) return "网络连接失败";
+  if (/\b429\b|rate.?limit|too many requests/i.test(msg)) return "数据源限流";
+  if (/\b40[13]\b|unauthorized|forbidden|api.?key/i.test(msg)) return "数据源拒绝访问（权限/密钥）";
+  if (/\b5\d\d\b|bad gateway|service unavailable/i.test(msg)) return "数据源服务异常";
+  if (/JSON|parse|unexpected token|invalid/i.test(msg)) return "数据源返回格式异常";
+  if (/没拉到|全部拉取失败|no data|empty/i.test(msg)) return "数据源未返回数据";
+  return "";
+}
+
+/** Dedupe refresh errors (identical text merged with a ×N count) and
+ *  prefix a Chinese attribution where one is recognisable; the raw
+ *  message is kept verbatim in parentheses after the attribution. */
+function dedupeErrors(errors: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const e of errors) {
+    const t = e.trim();
+    if (t) counts.set(t, (counts.get(t) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([msg, n]) => {
+    const cat = errorCategory(msg);
+    const base = cat && !msg.startsWith(cat) ? `${cat}（${msg}）` : msg;
+    return n > 1 ? `${base}（同文案重复 ${n} 次，已合并）` : base;
+  });
+}
+
+/** Start index of the trailing window. windowDays is denominated in
+ *  TRADING days (250 ≈ 1 year), so the cut is by calendar date —
+ *  slicing by point count made a weekly series' "近2年" window span
+ *  500 weeks and a monthly series' span 500 months (NFCI / consumer
+ *  sentiment mislabelled). At least 24 points are kept when available
+ *  so monthly cards still carry a percentile on the 1y window; the
+ *  card prints the true windowFrom/count either way. */
+function windowStartIdx(dates: string[], windowDays?: number): number {
+  if (windowDays == null || windowDays >= 100000 || dates.length === 0) return 0;
+  const last = dates[dates.length - 1] ?? "";
+  const lastMs = Date.parse(`${last}T00:00:00Z`);
+  if (!Number.isFinite(lastMs)) return Math.max(0, dates.length - windowDays);
+  const cutoff = new Date(lastMs - Math.round(windowDays * 365.25 / 250) * 86400000).toISOString().slice(0, 10);
+  let i = dates.findIndex((d) => d >= cutoff);
+  if (i < 0) i = dates.length - 1;
+  const minPts = Math.min(24, dates.length);
+  if (dates.length - i < minPts) i = dates.length - minPts;
+  return i;
+}
 
 function histStats(dates: string[], values: number[], windowDays?: number, invert = false): HistStats | null {
   // Window alignment (user requirement): the percentile / median / range
   // are computed over exactly the window the chart displays, so the two
-  // always correspond. windowDays slices the tail of the series; omit it
-  // only for full-history consumers (decision signals, drawdowns).
+  // always correspond. Omit windowDays only for full-history consumers
+  // (decision signals, drawdowns).
   let d = dates;
   let v = values;
-  if (windowDays != null && values.length > windowDays) {
-    d = dates.slice(-windowDays);
-    v = values.slice(-windowDays);
+  if (windowDays != null) {
+    const i = windowStartIdx(dates, windowDays);
+    d = dates.slice(i);
+    v = values.slice(i);
   }
   dates = d;
   values = v;
+  // Future-dated points cannot be real closes yet (bad source row or a
+  // timezone slip): exclude them from every statistic and label it in
+  // `quality` instead of letting one print set the min/max/percentile.
+  const quality = anomalyNotes(dates, values);
+  const todayBj = bjTodayCached();
+  if (dates.some((x) => x > todayBj)) {
+    const keep = dates.map((x, i) => (x <= todayBj ? i : -1)).filter((i) => i >= 0);
+    dates = keep.map((i) => dates[i]!);
+    values = keep.map((i) => values[i]!);
+  }
   if (values.length < 20) return null;
   const current = values[values.length - 1];
   if (current === undefined) return null;
@@ -4932,6 +5236,7 @@ function histStats(dates: string[], values: number[], windowDays?: number, inver
     count: values.length,
     label: labelFor(percentile),
     invert,
+    quality,
   };
 }
 
@@ -5150,6 +5455,8 @@ const statsZ = z.object({
   // Bond-valuation lens flag (see labelFor): true for term yields and
   // spreads — low percentile = corresponding bond expensive.
   invert: z.boolean(),
+  // Data-quality caveat (see HistStats.quality); "" = clean sample.
+  quality: z.string(),
 });
 
 const chartPtZ = z.object({ d: z.string(), v: z.number(), partial: z.boolean().optional() });
@@ -5165,6 +5472,11 @@ const indicatorZ = z.object({
   change: z.number().nullable(),
   state: z.string(),
   note: z.string(),
+  // Calendar days from `date` to today (Beijing); null when date is
+  // empty. Lets the client amber-flag stale cards without recomputing.
+  staleDays: z.number().nullable(),
+  // Data-quality caveat for this card's series; "" = nothing flagged.
+  dataNote: z.string(),
   stats: statsZ.nullable(),
   // History curve for the card, sliced to exactly the same windowDays
   // tail as `stats` (see makeIndicator's withChart). Empty for cards
@@ -5172,6 +5484,42 @@ const indicatorZ = z.object({
   // correlation scalar) or whose page already charts the same series
   // at section level (yields / money blocks).
   chart: z.array(chartPtZ),
+  // Real sample window behind stats/chart (v2.8): the actual first/last
+  // dates and point count used, so the page labels the true window
+  // (e.g. a monthly series under a 500-trading-day page window is
+  // ~41 years of months, not "近 2 年"). windowLabel is ready to print.
+  windowFrom: z.string(),
+  windowTo: z.string(),
+  windowCount: z.number(),
+  windowLabel: z.string(),
+});
+
+const dividendItemZ = z.object({
+  key: z.string(),
+  name: z.string(),
+  asset: z.string(),
+  assetLabel: z.string(),
+  // Trailing dividend yield in percent; null = not yet obtained (never 0-filled).
+  divYieldPct: z.number().nullable(),
+  // Trailing-12-month dividend per share in the instrument's currency; null if unknown.
+  ttmDividendPerShare: z.number().nullable(),
+  currency: z.string(),
+  date: z.string(), // data date of divYieldPct; "" when missing
+  source: z.string(),
+  exDividendDate: z.string(), // latest known ex-dividend date; "" when unknown
+  payoutMonths: z.array(z.number()), // observed payout/ex-div months (1-12); [] = calendar not obtained
+  payoutNote: z.string(),
+  status: z.string(), // "ok" | "missing" | "stale"
+  statusNote: z.string(),
+});
+
+const cardStatusZ = z.object({
+  key: z.string(),
+  name: z.string(),
+  status: z.string(), // "ok" | "degraded" | "missing" | "stale"
+  note: z.string(),
+  date: z.string(),
+  points: z.number(),
 });
 
 const instrumentZ = z.object({
@@ -5194,6 +5542,10 @@ const instrumentZ = z.object({
   // changeNote instead of a multi-day cumulative number.
   changePct: z.number().nullable(),
   changeNote: z.string(),
+  // Calendar days from `date` to today (Beijing); null when date empty.
+  staleDays: z.number().nullable(),
+  // Data-quality /口径 caveat （复权存疑、未来点、坏点、MA 退化）; "" = clean.
+  dataNote: z.string(),
   ma20: z.number().nullable(),
   ma60: z.number().nullable(),
   ma120: z.number().nullable(),
@@ -5247,17 +5599,17 @@ const instrumentZ = z.object({
     })
     .nullable(),
   // True while a weekly/monthly accumulation series exists but its
-  // 5y sample is still under 8 points: the card prints 积累中
+  // 5y sample is still under 8 points: the card prints 样本积累中
   // (with the stored point count) instead of 暂无历史 PE 数据.
   peAccumulating: z.boolean(),
   // Stored accumulation point count while peAccumulating (null otherwise):
-  // the card's chip prints 积累中 n/8 from this, never a hardcoded count.
+  // the card's chip prints 样本积累中 n/8 from this, never a hardcoded count.
   peAccumulatingCount: z.number().nullable(),
   // Forward 12M PE (manually accumulated, forward_pe table): the
   // latest recorded value + the source edition's 5y/10y averages.
   // percentile/n count the stored rows' own 5y window (same
   // 8-point floor as TTM); null below 8 rows — the card then shows
-  // 积累中 (n/8). Display-only: NEVER a signal factor (signals
+  // 样本积累中 (n/8). Display-only: NEVER a signal factor (signals
   // score valuation from TTM PE only).
   fwdPe: z
     .object({
@@ -5275,6 +5627,26 @@ const instrumentZ = z.object({
       points: z.array(z.object({ d: z.string(), v: z.number() })),
     })
     .nullable(),
+  assetLabel: z.string(), // user-language asset class (asset stays the internal key)
+  benchmarkKey: z.string(), // "" when none
+  benchmarkName: z.string(),
+  // Unified sector excess (v2.8): own 63-trading-day return minus the
+  // group benchmark's over the SAME common start/end dates for every
+  // member of the group (ussec/usdiv vs 标普500, cnsec vs 沪深300).
+  // Null outside those groups or when common dates are insufficient.
+  sectorExcess: z
+    .object({
+      excessPct: z.number(), // percentage points
+      ownReturnPct: z.number(),
+      benchmarkReturnPct: z.number(),
+      benchmarkKey: z.string(),
+      benchmarkName: z.string(),
+      fromDate: z.string(),
+      toDate: z.string(),
+      tradingDays: z.number(),
+    })
+    .nullable(),
+  dividend: dividendItemZ.nullable(),
   indicators: z.array(indicatorZ),
   // Chart points are NOT in the dashboard payload (they were ~85% of its
   // bytes); the client lazy-loads them per instrument via
@@ -5308,6 +5680,8 @@ const drawdownZ = z.object({
   thresholdPct: z.number(), // episode depth threshold used for this instrument (8% equities/gold, 2% CN bond ETFs)
   episodeCount: z.number(), // total episodes at that threshold in the window
   episodes: z.array(episodeZ), // top episodes by depth (max 6)
+  assetLabel: z.string(),
+  dataNote: z.string(), // cleaning/suspect-point note for this series; "" = clean
 });
 
 const signalZ = z.object({
@@ -5336,7 +5710,7 @@ const signalZ = z.object({
   caution: z.string(),
   date: z.string(),
   // "" when the signal was computed normally. When the input data for a
-  // signal never landed (e.g. FRED timed out, so no HY OAS series), the
+  // signal never landed (e.g. 美联储经济数据库 timed out, so no HY OAS series), the
   // signal still occupies its slot as a placeholder: verdict "数据未到",
   // score 0, and this field carries the plain-language reason (what is
   // missing, why, and that the next successful refresh restores it).
@@ -5504,12 +5878,13 @@ function makeIndicator(args: {
   if (last === undefined) return null;
   let chart: z.infer<typeof chartPtZ>[] = [];
   if (args.withChart) {
-    const start =
-      args.windowDays != null && args.values.length > args.windowDays
-        ? args.values.length - args.windowDays
-        : 0;
+    const start = windowStartIdx(args.dates, args.windowDays);
     chart = args.dates.slice(start).map((d, i) => ({ d, v: args.values[start + i] ?? 0 }));
   }
+  const winStart = windowStartIdx(args.dates, args.windowDays);
+  const windowFrom = args.dates[winStart] ?? "";
+  const windowTo = args.dates[args.dates.length - 1] ?? "";
+  const windowCount = Math.max(0, args.values.length - winStart);
   return {
     key: args.key,
     name: args.name,
@@ -5521,8 +5896,16 @@ function makeIndicator(args: {
     change: prev !== undefined ? last - prev : null,
     state: args.state,
     note: args.note,
+    staleDays: staleDaysFor(args.dates[args.dates.length - 1] ?? ""),
+    // Derived indicator values (RSI/MACD/…) legitimately jump >50%, so
+    // only the future-date check applies here, not the bad-tick shape.
+    dataNote: anomalyNotes(args.dates, args.values, { spikes: false }),
     stats: histStats(args.dates, args.values, args.windowDays, args.invert ?? false),
     chart,
+    windowFrom,
+    windowTo,
+    windowCount,
+    windowLabel: windowFrom && windowTo ? `统计窗口 ${windowFrom} 至 ${windowTo}（共 ${windowCount} 个数据点）` : "统计窗口暂无数据",
   };
 }
 
@@ -5567,7 +5950,13 @@ function computeInstrument(
   const ma250s = smaSeries(closes, 250);
   const at = (s: (number | null)[], back = 0) => s[s.length - 1 - back] ?? null;
   const ma20 = at(ma20s);
-  const ma60 = at(ma60s);
+  const ma60Raw = at(ma60s);
+  // MA20 exactly equal to MA60 with both samples full means a flat /
+  // duplicated / degenerate series, not a real crossover reading: null
+  // MA60 and label it in dataNote rather than printing two identical
+  // "different" averages.
+  const maDegenerate = ma20 != null && ma60Raw != null && ma20 === ma60Raw;
+  const ma60 = maDegenerate ? null : ma60Raw;
   const ma120 = at(ma120s);
   const ma250 = at(ma250s);
 
@@ -5781,25 +6170,23 @@ function computeInstrument(
     }
   }
 
-  // Relative strength vs benchmark (3M excess return)
+  // Relative strength vs benchmark (3M excess return, percentage
+  // points): own return minus benchmark return over the same aligned
+  // 63-trading-day window — identical caliber to the momentum column,
+  // so 近3月涨跌 − 基准近3月涨跌 = 跑赢基准 in the ranking table.
   if (benchmarkPts && benchmarkPts.length > 70) {
     const bMap = new Map(benchmarkPts.map((p) => [p.date, p.value]));
-    const aligned: { d: string; diff: number }[] = [];
-    let baseDiff: number | null = null;
+    const aligned: { d: string; c: number; b: number }[] = [];
     dates.forEach((d, i) => {
       const b = bMap.get(d);
       const c = closes[i];
-      if (b !== undefined && c !== undefined && b > 0 && c > 0) {
-        const diff = Math.log(c) - Math.log(b);
-        if (baseDiff === null) baseDiff = diff;
-        aligned.push({ d, diff });
-      }
+      if (b !== undefined && c !== undefined && b > 0 && c > 0) aligned.push({ d, c, b });
     });
     if (aligned.length > 70) {
       const rsVals = aligned.map((a, i) => {
         if (i < 63) return null;
         const prev = aligned[i - 63];
-        return prev ? (a.diff - prev.diff) * 100 : null;
+        return prev ? ((a.c / prev.c - 1) - (a.b / prev.b - 1)) * 100 : null;
       });
       const rsDates = aligned.map((a) => a.d);
       const rsP = paired(rsDates, rsVals);
@@ -5815,7 +6202,7 @@ function computeInstrument(
             dates: rsP.d,
             values: rsP.v,
             state: rsNow > 0 ? "跑赢基准" : "跑输基准",
-            note: "正数 = 这段时间比基准涨得多（或跌得少）；负数 = 落后于基准。挑基金和板块时这是最常用的一把尺。",
+            note: "正数 = 这段时间比基准涨得多（或跌得少）；负数 = 落后于基准。口径：近 63 个交易日自身涨跌幅减基准涨跌幅（百分点），与近3月涨跌同窗口同口径。挑基金和板块时这是最常用的一把尺。",
           }),
         );
       }
@@ -5834,6 +6221,12 @@ function computeInstrument(
     partial: pts[pts.length - 1]?.partial === true,
     changePct,
     changeNote,
+    staleDays: staleDaysFor(dates[dates.length - 1] ?? ""),
+    dataNote: [
+      seriesCleanNotes.get(cfg.key) ?? "",
+      qualityNoteFor(cfg.key, dates, closes),
+      maDegenerate ? "MA20 与 MA60 同值（样本不足或数据异常），MA60 已置空" : "",
+    ].filter(Boolean).join("；"),
     ma20,
     ma60,
     ma120,
@@ -5851,12 +6244,104 @@ function computeInstrument(
     peAccumulating: false,
     peAccumulatingCount: null,
     fwdPe: null,
+    assetLabel: assetLabelOf(cfg.asset),
+    benchmarkKey: cfg.benchmark ?? "",
+    benchmarkName: cfg.benchmark ? (PRICE_SERIES.find((c) => c.key === cfg.benchmark)?.name ?? cfg.benchmark) : "",
+    sectorExcess: null,
+    dividend: null,
     indicators,
     chartMeta: (() => {
       const win = pts.slice(-windowDays);
       return { from: win[0]?.date ?? "", to: win[win.length - 1]?.date ?? "", count: win.length };
     })(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Series cleaning (v2.8 data-quality layer, read-time so already-stored
+// bad points are cleaned without waiting for a rebuild):
+//  · A single point jumping past the asset's plausible daily move and
+//    reverting next day is a bad tick — dropped, noted as 存疑.
+//  · A persistent level shift at a simple split/scale factor
+//    (1/10, 1/5, 1/4, 1/3, 1/2, 2, 3, 4, 5, 10 — e.g. an ETF split or a
+//    ×10 scale error like a credit-bond ETF printing 10.48 instead of
+//    ~104.8) forward-adjusts the earlier segment by that factor so
+//    returns/drawdowns stay continuous — noted prominently as 复权清洗.
+//  · A persistent shift at no simple factor, or a final point jumping
+//    past the threshold in a price-limited market (CN/bond/credit),
+//    is dropped as 存疑 rather than dressed up as a real price.
+// Thresholds: CN/bond/credit ETFs have ~10% daily limits, so >20% in
+// one step cannot be a real close; US sector/dividend ETFs and gold
+// use 40%/35% (2020-style crashes stay intact). Single US stocks are
+// NOT cleaned this way (earnings gaps are real).
+// ---------------------------------------------------------------------------
+
+const ASSET_LABELS: Record<string, string> = {
+  us: "美股大盘", cn: "A股大盘", hk: "港股", gold: "黄金与贵金属", macro: "宏观",
+  ussec: "美股板块", cnsec: "A股板块", credit: "信用债", bondetf: "利率债",
+  usdiv: "美股红利", uswatch: "美股自选", cnstyle: "A股风格",
+};
+function assetLabelOf(asset: string): string {
+  return ASSET_LABELS[asset] ?? asset;
+}
+
+const CLEAN_THRESHOLD: Record<string, number> = {
+  cn: 0.2, cnsec: 0.2, cnstyle: 0.2, bondetf: 0.2, credit: 0.2, hk: 0.35,
+  us: 0.4, ussec: 0.4, usdiv: 0.4, gold: 0.35, macro: 0.6,
+};
+const SPLIT_FACTORS = [0.1, 0.2, 0.25, 1 / 3, 0.5, 2, 3, 4, 5, 10];
+
+/** Notes from the most recent loadAllSeries cleaning pass, by series key. */
+let seriesCleanNotes = new Map<string, string>();
+
+export function cleanPriceSeries(cfg: PriceCfg, pts: Pt[]): { pts: Pt[]; note: string } {
+  const thr = CLEAN_THRESHOLD[cfg.asset];
+  if (thr === undefined || pts.length < 3) return { pts, note: "" };
+  const out: Pt[] = [];
+  const notes: string[] = [];
+  let dropped = 0;
+  let firstDropped = "";
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i]!;
+    const prev = out[out.length - 1];
+    if (!prev || !(prev.value > 0) || !(pt.value > 0)) {
+      if (pt.value > 0) out.push({ ...pt });
+      else { dropped++; if (!firstDropped) firstDropped = pt.date; }
+      continue;
+    }
+    const ratio = pt.value / prev.value;
+    if (Math.abs(ratio - 1) <= thr) { out.push({ ...pt }); continue; }
+    const next = pts[i + 1];
+    // Bad tick: next point is back near the pre-jump level.
+    if (next && next.value > 0 && Math.abs(next.value / prev.value - 1) <= thr / 2) {
+      dropped++; if (!firstDropped) firstDropped = pt.date;
+      continue;
+    }
+    // Persistent level shift at a simple split/scale factor.
+    const factor = SPLIT_FACTORS.find((f) => Math.abs(ratio / f - 1) <= 0.1);
+    const persists = next !== undefined && next.value > 0 && Math.abs(next.value / pt.value - 1) <= 0.15;
+    if (factor !== undefined && (persists || next === undefined) && cfg.asset !== "us") {
+      // A final-point scale jump in a price-limited market is more
+      // likely a bad print than a split that happened today with no
+      // confirmation: drop it instead of rewriting all history.
+      if (next === undefined && (cfg.asset === "credit" || cfg.asset === "bondetf" || cfg.asset === "cnsec" || cfg.asset === "cn")) {
+        dropped++; if (!firstDropped) firstDropped = pt.date;
+        notes.push(`存疑：最新点 ${pt.date} 价格 ${pt.value} 较前一日跳变 ${((ratio - 1) * 100).toFixed(1)}%，超出该类资产单日合理幅度，已拦截不展示，请核对数据源`);
+        continue;
+      }
+      for (const q of out) q.value = Math.round(q.value * factor * 10000) / 10000;
+      notes.push(`复权清洗：${pt.date} 起价格水平跳变至原来的 ${factor} 倍（疑似拆分/份额折算未复权），此前历史已按 ${factor} 倍折算以保持涨跌与回撤连续，原始价格水平请以交易所公告为准`);
+      out.push({ ...pt });
+      continue;
+    }
+    // Unclassified jump: drop the point, keep the series honest.
+    dropped++; if (!firstDropped) firstDropped = pt.date;
+    notes.push(`存疑：${pt.date} 价格 ${pt.value} 较前一日跳变 ${((ratio - 1) * 100).toFixed(1)}%，无拆分公告口径可解释，已拦截该点`);
+  }
+  if (dropped > 0 && !notes.some((n) => n.includes("已拦截"))) {
+    notes.unshift(`存疑：已拦截 ${dropped} 个异常跳变点（首处 ${firstDropped}，单日跳变超 ${(thr * 100).toFixed(0)}% 且次日回到原水平附近，疑似坏点），不参与涨跌、回撤与百分位计算`);
+  }
+  return { pts: out, note: notes.join("；") };
 }
 
 // ---------------------------------------------------------------------------
@@ -5874,6 +6359,15 @@ async function loadAllSeries(ctx: Ctx): Promise<Map<string, Pt[]>> {
     const arr = map.get(r.seriesKey) ?? [];
     arr.push({ date: r.date, value: r.value, volume: r.volume, partial: r.partial === 1 });
     map.set(r.seriesKey, arr);
+  }
+  // Read-time cleaning for tracked price series (see cleanPriceSeries).
+  seriesCleanNotes = new Map();
+  for (const cfg of PRICE_SERIES) {
+    const raw = map.get(cfg.key);
+    if (!raw) continue;
+    const { pts, note } = cleanPriceSeries(cfg, raw);
+    if (note) seriesCleanNotes.set(cfg.key, note);
+    if (pts !== raw) map.set(cfg.key, pts);
   }
   return map;
 }
@@ -6008,7 +6502,7 @@ function sumCounts(list: StoreCounts[]): StoreCounts {
 
 function countsSummary(label: string, c: StoreCounts, series: number, seededNow: boolean): string {
   return seededNow
-    ? `${label}：首次种子入库 ${c.appended + c.reviewed} 点（${series} 条序列）`
+    ? `${label}：首次保存历史数据 ${c.appended + c.reviewed} 点（${series} 条序列）`
     : `${label}：追加 ${c.appended} 点 · 重叠复核 ${c.reviewed} 点（其中数值变化 ${c.changed} 点）· 历史跳过 ${c.skipped} 点（${series} 条序列）`;
 }
 
@@ -6029,9 +6523,30 @@ const dashboardResponse = z.object({
   // own 更新于 time, so cached data and freshly refreshed data are
   // visibly different.
   stages: z.array(
-    z.object({ stage: z.string(), finishedAt: z.string(), status: z.string(), detail: z.string() }),
+    z.object({
+      stage: z.string(),
+      finishedAt: z.string(),
+      status: z.string(),
+      detail: z.string(),
+      // Deduped failure lines for this stage's newest run (Chinese
+      // attribution prefixed, raw text kept in parentheses); [] when ok.
+      errors: z.array(z.string()),
+      // Attribution category of the first error （网络超时/限流/…); "" if none.
+      category: z.string(),
+      // Newest successful (status ok) finish time for this stage within
+      // the retained log window; null when none is on record.
+      lastOkAt: z.string().nullable(),
+    }),
   ),
+  // Newest refresh_log finish time (when data was last refreshed).
   updatedAt: z.string().nullable(),
+  // Data cutoff: the newest data date (YYYY-MM-DD) across hero /
+  // instruments / yields in this payload; "" when no data. This is the
+  // 数据截点 — distinct from updatedAt (refresh wall-clock time).
+  asOf: z.string(),
+  // Decision-signal slot accounting: total === valid + missing always;
+  // a slot is missing iff its `missing` reason is non-empty.
+  signalCounts: z.object({ total: z.number(), valid: z.number(), missing: z.number() }),
   refreshStatus: z.string(),
   refreshDetail: z.string(),
   hero: z.array(
@@ -6153,7 +6668,7 @@ const dashboardResponse = z.object({
   // FINRA 保证金负债 (v108): monthly, $ millions (the source's unit).
   // stats are FULL-history by design (monthly series; the page window
   // is a trading-day count and does not apply) — except in the
-  // seed-only state (xlsx not yet landed, 13 page months), where
+  // seed-only state (官方历史文件 not yet landed, 13 page months), where
   // seedStats flags that the percentile covers only those months.
   marginUs: z
     .object({
@@ -6168,7 +6683,7 @@ const dashboardResponse = z.object({
       distHighPct: z.number(),
       stats: statsZ.nullable(),
       seedStats: z.boolean(),
-      fullHistory: z.boolean(), // true once the official xlsx history is on file
+      fullHistory: z.boolean(), // true once the official 官方历史文件 history is on file
       chart: z.array(z.object({ d: z.string(), debt: z.number(), spx: z.number().nullable() })),
       points: z.number(), // stored months
     })
@@ -6245,12 +6760,12 @@ const dashboardResponse = z.object({
   // AI 硬件现货 (v124, 2026-11-22): latest stored snapshot per spot
   // series (value / Beijing snapshot date / the board row's own quote
   // date / change vs the previous snapshot / sample count — samples
-  // < 8 render 积累中 on the page and carry no percentile), the RTX 50
+  // < 8 render 样本积累中 on the page and carry no percentile), the RTX 50
   // street-price snapshots (cheapest in-stock offer per model, with
   // the offer count + cheapest retailer from the latest snapshot),
   // the static HBM reference points (no public spot market — cards
   // only, never a line), and the stored TrendForce storage/spot news.
-  // No stock prices in this module — spot prices and street prices only.
+  // No stock prices in this module by the user's instruction.
   aiHardware: z.object({
     spots: z.array(
       z.object({
@@ -6263,6 +6778,16 @@ const dashboardResponse = z.object({
         reportedDate: z.string(),
         changePct: z.number().nullable(),
         points: z.number(),
+        // Unit caliber (v2.8): capacity is in Gb (gigabits) per chip —
+        // 16Gb = 2GB. pricePerGB is derived for cross-spec comparison.
+        capacityGb: z.number(),
+        capacityGB: z.number(),
+        pricePerGB: z.number().nullable(),
+        unitNote: z.string(),
+        // Quote lag: calendar days from the board's own quote date
+        // (reportedDate) to today; null when the board gave no date.
+        lagDays: z.number().nullable(),
+        lagLabel: z.string(),
       }),
     ),
     gpus: z.array(
@@ -6299,6 +6824,104 @@ const dashboardResponse = z.object({
       }),
     ),
   }),
+  // 板块估值 (v126, 2026-11-25): read-only over the sector_valuation
+  // table (Siblis month-end snapshots + Dec year-end TTM PEs) plus
+  // the sec_* instruments' existing fwdPe objects (FactSet, from
+  // forward_pe — never re-read or duplicated here). mean10y is the
+  // average of the stored year-end TTM PEs (negative prints stored
+  // as NULL and excluded; mean10yN is the sample count behind it).
+  // yearend carries every stored year-end point (v null = 负值） so
+  // the card can draw the mini line and label the gap honestly.
+  // The cheap/expensive signal is computed client-side from
+  // fwdPe.percentile ONLY (the sector's own forward-PE history);
+  // xlre carries no signal by design (PE is meaningless for REITs).
+  sectorValuation: z.object({
+    spx: z.object({
+      ttmPe: z
+        .object({
+          value: z.number(),
+          date: z.string(),
+          percentile: z.number(),
+          median: z.number(),
+          n: z.number(),
+          source: z.string(),
+        })
+        .nullable(),
+      fwdPe: z
+        .object({
+          value: z.number(),
+          date: z.string(),
+          avg5: z.number().nullable(),
+          avg10: z.number().nullable(),
+          percentile: z.number().nullable(),
+          n: z.number(),
+          source: z.string(),
+          points: z.array(z.object({ d: z.string(), v: z.number() })),
+        })
+        .nullable(),
+    }),
+    sectors: z.array(
+      z.object({
+        key: z.string(), // xlb … xly (SPDR ticker minus case)
+        name: z.string(),
+        short: z.string(), // scatter-plot label
+        monthly: z
+          .object({
+            date: z.string(), // month-end YYYY-MM-DD
+            trailingPe: z.number().nullable(),
+            forwardPeSiblis: z.number().nullable(),
+            impliedGrowth: z.number().nullable(), // percent
+            growth1y: z.number().nullable(), // percent
+            growth3y: z.number().nullable(), // percent, annualised
+            growth5y: z.number().nullable(), // percent, annualised
+            source: z.string(),
+          })
+          .nullable(),
+        mean10y: z.number().nullable(),
+        mean10yN: z.number(),
+        yearend: z.array(z.object({ d: z.string(), v: z.number().nullable() })),
+        fwdPe: z
+          .object({
+            value: z.number(),
+            date: z.string(),
+            avg5: z.number().nullable(),
+            avg10: z.number().nullable(),
+            percentile: z.number().nullable(),
+            n: z.number(),
+            source: z.string(),
+            points: z.array(z.object({ d: z.string(), v: z.number() })),
+          })
+          .nullable(),
+      }),
+    ),
+  }),
+  // Dividend block (v2.8): yield / TTM dividend / observed payout
+  // months for US dividend ETFs + CN dividend sector ETFs. Missing
+  // legs are explicit (status/statusNote), never zero-filled.
+  dividend: z.array(dividendItemZ),
+  // 11 SPDR sector dividend yields (dy_sec_* weekly Yahoo quote points,
+  // stored by the PE stage; v2.9 first display). Null yield = not yet
+  // accumulated, labelled on the page, never estimated.
+  sectorDivYield: z.array(
+    z.object({
+      key: z.string(),
+      name: z.string(),
+      divYieldPct: z.number().nullable(),
+      date: z.string(),
+      points: z.number(),
+    }),
+  ),
+  // Gold real-rate explicit state (v2.8): always present, even when
+  // the full wall-street card cannot render.
+  goldRealRate: z.object({
+    status: z.string(), // "ok" | "degraded" | "missing" | "stale"
+    value: z.number().nullable(),
+    date: z.string(),
+    points: z.number(),
+    note: z.string(),
+  }),
+  wallstStatus: z.array(cardStatusZ),
+  macroStatus: z.array(cardStatusZ),
   style: z.array(indicatorZ),
   seasonality: z.array(
     z.object({
@@ -6330,6 +6953,9 @@ const dashboardResponse = z.object({
       down: z.number().nullable(),
       aboveMa50Pct: z.number().nullable(),
       aboveMa200Pct: z.number().nullable(),
+      // Full-market rows only: combined index weight of the 10 largest
+      // constituents in the cloud snapshot (concentration gauge).
+      top10WeightPct: z.number().nullable(),
       farFromHigh: z.number().nullable(), // % of constituents >30% below their 52w high (count)
       asOf: z.string(), // full-market row: latest constituent close date; "" on tracked pools
       fullMarket: z.boolean(),
@@ -6417,7 +7043,7 @@ async function writeStageLog(ctx: Ctx, stage: string, r: StageResult): Promise<v
   await db.insert(schema.refreshLog).values({
     stage,
     status,
-    detail: r.errors.length ? r.errors.join("；") : (r.summary ?? `成功更新 ${r.fetched} 条序列`),
+    detail: r.errors.length ? dedupeErrors(r.errors).join("；") : (r.summary ?? `成功更新 ${r.fetched} 条序列`),
   });
   await pruneRefreshLog(ctx);
 }
@@ -6691,7 +7317,7 @@ async function stageMargin(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
     }
   }
 
-  // FINRA: monthly — the xlsx carries the full history every time, so
+  // FINRA: monthly — the 官方历史文件 carries the full history every time, so
   // a landed fetch simply rewrites it; only a NEW month changes the
   // tail. On failure: a stored full history stays untouched (named
   // error), an empty / seed-only store takes the verified page seed.
@@ -6714,7 +7340,7 @@ async function stageMargin(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
   } catch (e) {
     const prevCount = coverage.get("finra_margin_debt")?.count ?? 0;
     if (prevCount >= 100) {
-      errors.push(`FINRA 保证金负债 xlsx: ${e instanceof Error ? e.message : String(e)}（全历史旧数据保留）`);
+      errors.push(`FINRA 保证金负债 官方历史文件: ${e instanceof Error ? e.message : String(e)}（全历史旧数据保留）`);
       finraFull = true;
     } else {
       const seed = FINRA_PAGE_SEED;
@@ -6760,7 +7386,7 @@ async function stageMargin(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
       : szSource === "szse"
         ? "；深市来源：深交所官网"
         : "") +
-    (finraFull === false ? "；FINRA 全历史 xlsx 本次未取到：已按 FINRA 官网页面最近 13 个月值入库，全历史百分位暂缺、待 xlsx 接入" : "");
+    (finraFull === false ? "；FINRA 全历史 官方历史文件 本次未取到：已按 FINRA 官网页面最近 13 个月值保存，全历史百分位暂缺、待 官方历史文件 接入" : "");
   return { fetched, errors, summary };
 }
 
@@ -6965,7 +7591,7 @@ async function stagePe(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
   // trailingPE stores nothing (never zero-filled); values outside
   // 3–200 are rejected as bad prints. Percentile appears
   // automatically once a series reaches 8 weekly points (~8 weeks);
-  // until then the card shows 积累中. Source label (see the
+  // until then the card shows 样本积累中. Source label (see the
   // getDashboard attach) says plainly this is Yahoo current prints,
   // not an official series. The 6-day throttle reads the series'
   // stored maxDate from the coverage map taken at stage start.
@@ -6975,27 +7601,56 @@ async function stagePe(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
     const quotes = await fetchYahooQuoteBatch(etfSyms);
     const bj = new Date(Date.now() + 8 * 3600_000);
     const today = `${bj.getUTCFullYear()}-${String(bj.getUTCMonth() + 1).padStart(2, "0")}-${String(bj.getUTCDate()).padStart(2, "0")}`;
+    const divMeta: Record<string, { exDividendDate: string; dividendDate: string }> = {};
     for (const sym of etfSyms) {
       const key = symToKey[sym]!;
-      const pe = quotes.get(sym)?.peTtm ?? null;
+      const q = quotes.get(sym);
+      const pe = q?.peTtm ?? null;
+      const weeklyDue = (seriesKey: string): boolean => {
+        const lastDate = coverage.get(seriesKey)?.maxDate ?? "";
+        if (!lastDate) return true;
+        return (Date.parse(`${today}T00:00:00Z`) - Date.parse(`${lastDate}T00:00:00Z`)) / 86400000 >= 6;
+      };
       try {
         if (pe === null || !(pe >= 3 && pe <= 200)) throw new Error(pe === null ? "Yahoo 未返回 trailingPE" : `PE 越界（${pe}）`);
-        const prev = coverage.get(peSeriesKey(key));
-        const lastDate = prev?.maxDate ?? "";
-        if (lastDate) {
-          const ageDays = (Date.parse(`${today}T00:00:00Z`) - Date.parse(`${lastDate}T00:00:00Z`)) / 86400000;
-          if (ageDays < 6) continue; // weekly cadence: at most one point per 6 days
+        if (weeklyDue(peSeriesKey(key))) {
+          counts.push(await storeSeriesCounted(ctx, peSeriesKey(key), [{ date: today, value: Math.round(pe * 100) / 100, volume: null }], coverage.get(peSeriesKey(key))));
+          fetched++;
         }
-        counts.push(await storeSeriesCounted(ctx, peSeriesKey(key), [{ date: today, value: Math.round(pe * 100) / 100, volume: null }], prev));
-        fetched++;
       } catch (e) {
         errors.push(`${sym}（${key}）周度 PE: ${e instanceof Error ? e.message : String(e)}`);
       }
+      // Dividend yield + TTM dividend per share (v2.8), same batch:
+      // dy_<key> in percent, divrate_<key> in $/share. Sanity bounds
+      // reject bad prints; a missing field stores nothing.
+      try {
+        const dy = q?.divYieldPct ?? null;
+        if (dy !== null && dy > 0 && dy <= 25 && weeklyDue(`dy_${key}`)) {
+          counts.push(await storeSeriesCounted(ctx, `dy_${key}`, [{ date: today, value: dy, volume: null }], coverage.get(`dy_${key}`)));
+        }
+        const dr = q?.divRateTtm ?? null;
+        if (dr !== null && dr > 0 && dr <= 100 && weeklyDue(`divrate_${key}`)) {
+          counts.push(await storeSeriesCounted(ctx, `divrate_${key}`, [{ date: today, value: Math.round(dr * 10000) / 10000, volume: null }], coverage.get(`divrate_${key}`)));
+        }
+        if (q && (q.exDividendDate || q.dividendDate)) {
+          divMeta[key] = { exDividendDate: q.exDividendDate, dividendDate: q.dividendDate };
+        }
+      } catch (e) {
+        errors.push(`${sym}（${key}）股息率: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (Object.keys(divMeta).length > 0) {
+      try {
+        const rows = await ctx.db<typeof schema>().select().from(schema.chronicleData).where(eq(schema.chronicleData.key, "_dividend_meta"));
+        let prevMeta: Record<string, { exDividendDate: string; dividendDate: string }> = {};
+        if (rows[0]) { try { prevMeta = JSON.parse(rows[0].payload) as typeof prevMeta; } catch { prevMeta = {}; } }
+        await upsertChronicleRow(ctx, "_dividend_meta", JSON.stringify({ ...prevMeta, ...divMeta }));
+      } catch { /* meta is display-only; series already stored */ }
     }
   } catch (e) {
     errors.push(`SPDR/红利周度 PE 整腿失败: ${e instanceof Error ? e.message : String(e)}`);
   }
-  return { fetched, errors, summary: countsSummary("指数历史 PE 序列（中证官网月末点 + Multpl 标普 500 月度点 + Shiller CAPE 历史 + Siblis 恒生年度点 + Yahoo ETF 周度 PE 积累）", sumCounts(counts), fetched, seededNow) + capeNote };
+  return { fetched, errors, summary: countsSummary("指数历史 PE 序列（中证官网月末点 + Multpl 标普 500 月度点 + Shiller CAPE 历史 + Siblis 恒生年度点 + Yahoo ETF 周度 PE 与股息率积累）", sumCounts(counts), fetched, seededNow) + capeNote };
 }
 
 /** Money-market rates: ChinaMoney repo fixings + SHIBOR, exchange repo
@@ -7041,8 +7696,8 @@ async function stageMoney(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
  *  publishers) win their keys; NY Fed ACM / Michigan extras fill theirs;
  *  BLS (primary publisher) supplies the CPI / unemployment monthly macro
  *  series; corporate profits come from BEA direct (NIPA T11200 line 45,
- *  the authoritative publisher) with FRED's CP mirror as fallback;
- *  FRED fills whatever remains (HY/IG OAS, broad USD, core PCE) via its
+ *  the authoritative publisher) with 美联储经济数据库's CP mirror as fallback;
+ *  美联储经济数据库 fills whatever remains (HY/IG OAS, broad USD, core PCE) via its
  *  official API with the server-held key — fetched normally on every
  *  run (the fredgraph-era daily gate is retired; the API answers
  *  reliably and the free key's 120 req/min limit is far above this
@@ -7099,7 +7754,7 @@ async function stageWallst(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
     failures.push(`官方宏观补充序列: ${extrasRes.reason instanceof Error ? extrasRes.reason.message : String(extrasRes.reason)}`);
   }
   // BLS is the primary publisher of CPI / unemployment — its keys win;
-  // FRED (merged next, fill-only) supplies the same series when BLS is
+  // 美联储经济数据库 (merged next, fill-only) supplies the same series when BLS is
   // down, plus core PCE, which has no other keyless official channel.
   if (blsRes.status === "fulfilled") {
     for (const [k, v] of blsRes.value) map.set(k, v);
@@ -7107,10 +7762,10 @@ async function stageWallst(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
     failures.push(`美国劳工统计局 BLS（CPI/失业率）: ${blsRes.reason instanceof Error ? blsRes.reason.message : String(blsRes.reason)}`);
   }
   // Corporate profits (fredcp): BEA direct wins when it lands fresh
-  // points (tail no older than the stored tail); the FRED merge below
+  // points (tail no older than the stored tail); the 美联储经济数据库 merge below
   // is fill-only, so a BEA hit is never overwritten by the mirror.
-  // When BEA misses, FRED's CP fills and the stage summary says so;
-  // the BEA failure text surfaces as an error only when FRED also
+  // When BEA misses, 美联储经济数据库's CP fills and the stage summary says so;
+  // the BEA failure text surfaces as an error only when 美联储经济数据库 also
   // missed, so a covered fallback never reads as a failure.
   let cpSource: "bea" | "fred" | null = null;
   let cpBeaMiss: string | null = null;
@@ -7133,13 +7788,13 @@ async function stageWallst(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
     for (const f of fredRes.value.failures) {
       const id = f.split("（")[0] ?? "";
       const key = keyById.get(id);
-      if (!key || !map.has(key)) failures.push(`FRED ${f}`);
+      if (!key || !map.has(key)) failures.push(`美联储经济数据库 ${f}`);
     }
   } else if (!["fredhy", "fredig", "fredcp", "fredusd"].every((k) => map.has(k))) {
-    failures.push("FRED 专属序列（HY/IG 利差、企业利润、广义美元）: FRED API 本次未返回，未拉到");
+    failures.push("美联储经济数据库独有序列（高收益/投资级利差、企业利润、广义美元）本次未返回，未拉到");
   }
   // fredcp in the map without a BEA hit can only have come from the
-  // FRED merge (no other leg supplies that key).
+  // 美联储经济数据库 merge (no other leg supplies that key).
   if (!cpSource && map.has("fredcp")) cpSource = "fred";
   if (!cpSource && cpBeaMiss) failures.push(cpBeaMiss);
   if (map.size === 0) {
@@ -7164,7 +7819,7 @@ async function stageWallst(ctx: Ctx, rebuild: boolean): Promise<StageResult> {
   const allSeeded = [...map.keys()].every((k) => (coverage.get(k)?.count ?? 0) > 0);
   const summary =
     countsSummary("华尔街序列", sumCounts(counts), fetched, rebuild || !allSeeded) +
-    (cpSource === "fred" ? "；企业利润本次取自 FRED 镜像（BEA 直连未命中）" : "");
+    (cpSource === "fred" ? "；企业利润本次取自 美联储经济数据库 镜像（BEA 直连未命中）" : "");
   return { fetched, errors, summary };
 }
 
@@ -7314,8 +7969,8 @@ export async function fetchYahooQuote(symbol: string): Promise<YahooQuote | null
  *  so a tile's "current PE" and the panel's can never disagree. */
 export async function fetchYahooQuoteBatch(
   symbols: string[],
-): Promise<Map<string, { peTtm: number | null; epsTtm: number | null; price: number | null }>> {
-  const out = new Map<string, { peTtm: number | null; epsTtm: number | null; price: number | null }>();
+): Promise<Map<string, { peTtm: number | null; epsTtm: number | null; price: number | null; divYieldPct: number | null; divRateTtm: number | null; exDividendDate: string; dividendDate: string }>> {
+  const out = new Map<string, { peTtm: number | null; epsTtm: number | null; price: number | null; divYieldPct: number | null; divRateTtm: number | null; exDividendDate: string; dividendDate: string }>();
   try {
     const { cookie, crumb } = await yahooAuth();
     for (let i = 0; i < symbols.length; i += 100) {
@@ -7334,7 +7989,26 @@ export async function fetchYahooQuoteBatch(
           const v = q[k];
           return typeof v === "number" && Number.isFinite(v) ? v : null;
         };
-        out.set(sym, { peTtm: num("trailingPE"), epsTtm: num("epsTrailingTwelveMonths"), price: num("regularMarketPrice") });
+        // Dividend fields (v2.8): trailingAnnualDividendYield is a
+        // fraction (0.035 = 3.5%); dividendYield on some symbols is
+        // already percent — prefer the trailing fraction, fall back
+        // to dividendYield only when it is fraction-sized (< 1).
+        const trailYield = num("trailingAnnualDividendYield");
+        const divYieldRaw = num("dividendYield");
+        const divYieldPct = trailYield !== null && trailYield > 0 && trailYield < 1
+          ? Math.round(trailYield * 10000) / 100
+          : divYieldRaw !== null && divYieldRaw > 0 && divYieldRaw < 1
+            ? Math.round(divYieldRaw * 10000) / 100
+            : null;
+        const tsDate = (k: string): string => {
+          const v = num(k);
+          return v !== null && v > 0 ? dateInTz(v, "America/New_York") : "";
+        };
+        out.set(sym, {
+          peTtm: num("trailingPE"), epsTtm: num("epsTrailingTwelveMonths"), price: num("regularMarketPrice"),
+          divYieldPct, divRateTtm: num("trailingAnnualDividendRate"),
+          exDividendDate: tsDate("exDividendDate"), dividendDate: tsDate("dividendDate"),
+        });
       }
     }
   } catch {
@@ -7900,6 +8574,83 @@ function homStripMeta(raw: AnyRec): AnyRec {
   return out;
 }
 
+/**
+ * Chronicle data-quality pass (v2.8), applied at ingest AND at read
+ * time (stored payloads predate it). fin/rates xlf_yoy is a fraction
+ * (0.12 = +12% YoY; the page multiplies by 100): prints beyond
+ * ±250% YoY for a broad financial-sector ETF are unit-mixed/bad
+ * points (the page once drew a −7036%~8441% axis) — dropped and
+ * annotated, never rescaled silently.
+ */
+function sanitizeChronicleDataset(key: string, data: unknown): unknown {
+  if (key !== "fin/rates" || typeof data !== "object" || data === null) return data;
+  const d = { ...(data as AnyRec) };
+  const arr = d["xlf_yoy"];
+  if (!Array.isArray(arr)) return d;
+  const kept: unknown[] = [];
+  const dropped: { date: string; value: number }[] = [];
+  for (const o of arr) {
+    const r = (typeof o === "object" && o !== null ? o : {}) as AnyRec;
+    const v = typeof r["value"] === "number" ? r["value"] : null;
+    if (v !== null && Math.abs(v) > 2.5) {
+      dropped.push({ date: typeof r["date"] === "string" ? r["date"] : "", value: v });
+    } else kept.push(o);
+  }
+  d["xlf_yoy"] = kept;
+  d["dataQuality"] = {
+    field: "xlf_yoy",
+    thresholdPct: 250,
+    droppedCount: dropped.length,
+    droppedSample: dropped.slice(0, 5),
+    note: dropped.length
+      ? `存疑：XLF 同比涨幅已拦截 ${dropped.length} 个异常点（同比绝对值超 250%，疑似单位混杂/坏点，首处 ${dropped[0]?.date ?? ""} 原始值 ${dropped[0]?.value ?? ""}），不参与绘图；其余点为分数口径（0.12 = +12%）`
+      : "XLF 同比涨幅为分数口径（0.12 = +12%），无异常点",
+  };
+  return d;
+}
+
+/**
+ * 卷二 TTM PE reconciliation (v2.8): sp500/pe's latest point is a
+ * year-end/month-end series value, while sp500/forward-pe's
+ * current.trailing is the dataset-generation-time current print —
+ * different dates and earnings calibers, so the two numbers (once
+ * seen as 27.9 vs 23.5 on the same page) must not be read as the
+ * same gauge. Both datasets gain the same reconciliation object and
+ * a single unified current reading.
+ */
+function reconcileChroniclePe(datasets: Record<string, unknown>): void {
+  const peDs = datasets["sp500/pe"];
+  const fwdDs = datasets["sp500/forward-pe"];
+  if (typeof peDs !== "object" || peDs === null || typeof fwdDs !== "object" || fwdDs === null) return;
+  const pe = peDs as AnyRec;
+  const fwd = fwdDs as AnyRec;
+  const peArr = Array.isArray(pe["pe"]) ? (pe["pe"] as AnyRec[]) : [];
+  const lastPe = peArr.length ? peArr[peArr.length - 1] : undefined;
+  const peLatest = lastPe && typeof lastPe["value"] === "number"
+    ? { value: lastPe["value"] as number, date: typeof lastPe["date"] === "string" ? (lastPe["date"] as string) : "" }
+    : null;
+  const cur = (typeof fwd["current"] === "object" && fwd["current"] !== null ? fwd["current"] : {}) as AnyRec;
+  const trailing = typeof cur["trailing"] === "number" ? (cur["trailing"] as number) : null;
+  if (!peLatest && trailing === null) return;
+  const diffPct = peLatest && trailing !== null && peLatest.value !== 0
+    ? Math.round(((trailing / peLatest.value) - 1) * 1000) / 10
+    : null;
+  const note =
+    `口径说明：本页两处 TTM PE 不是同一个数。历史序列最新点 ${peLatest ? `${peLatest.value}（${peLatest.date}，年末/月末时点）` : "暂缺"}；` +
+    `远期 PE 区的当前 TTM ${trailing !== null ? trailing : "暂缺"} 是数据集生成时的当前值，时点与盈利口径都不同` +
+    `${diffPct !== null ? `，两者相差 ${diffPct}%` : ""}。统一读法：看“现在贵不贵”用当前值 ${trailing ?? peLatest?.value ?? "—"}，历史序列只看它在历史中的位置，不要把两处数字互换或平均。`;
+  const rec = {
+    peSeriesLatest: peLatest,
+    trailingCurrent: trailing,
+    diffPct,
+    unifiedCurrent: trailing ?? peLatest?.value ?? null,
+    unifiedCaliber: trailing !== null ? "当前值（远期 PE 数据集的 TTM）" : "历史序列最新点",
+    caliberNote: note,
+  };
+  pe["ttmPeReconciliation"] = rec;
+  fwd["ttmPeReconciliation"] = rec;
+}
+
 function trimHomDataset(key: string, raw: AnyRec): unknown {
   const d = homStripMeta(raw);
   const mapArr = (field: string, fn: (o: AnyRec) => AnyRec) => {
@@ -7975,7 +8726,7 @@ function trimHomDataset(key: string, raw: AnyRec): unknown {
     default:
       break;
   }
-  return d;
+  return sanitizeChronicleDataset(key, d);
 }
 
 async function upsertChronicleRow(ctx: Ctx, key: string, payload: string): Promise<void> {
@@ -8066,7 +8817,7 @@ async function stageChronicle(ctx: Ctx, rebuild: boolean): Promise<StageResult> 
 // ---------------------------------------------------------------------------
 // AI 硬件现货 (v124, 2026-11-22): DRAM / NAND spot snapshots, RTX 50
 // series street prices, and storage / spot-market news, all refreshed
-// by the ai-hardware stage. (Scope: NO stock-price
+// by the ai-hardware stage. (Scope fixed by the user: NO stock-price
 // series in this module — the prices stage's NVDA / MU / AVGO cards
 // live on the 美股 page and are not duplicated here.)
 //
@@ -8080,7 +8831,7 @@ async function stageChronicle(ctx: Ctx, rebuild: boolean): Promise<StageResult> 
 // inside a sane range or the point is dropped (never stored). The
 // site's own history curves are reverse-engineered composites and are
 // NEVER backfilled — spot series accumulate one snapshot per Beijing
-// day from launch, and the card says 积累中 until 8 points exist. The
+// day from launch, and the card says 样本积累中 until 8 points exist. The
 // point's date is the Beijing fetch day; the board row's own quote
 // date (reported · YYYY-MM-DD, when the row carries one) is kept in
 // the _aihw_spot_meta KV for display only.
@@ -8414,6 +9165,78 @@ async function stageAiHardware(ctx: Ctx, rebuild: boolean): Promise<StageResult>
   return { fetched, errors, summary: newsNote ? `${base}；${newsNote}` : base };
 }
 
+// 板块估值 (v126): Siblis month-end snapshot + Dec year-end history
+// into sector_valuation. Idempotent per month: once the page's
+// month-end snapshot is fully stored, later refreshes in the same
+// cycle skip the fetch entirely. A parse failure writes nothing —
+// the stored rows stay exactly as they were.
+async function stageSectorValuation(ctx: Ctx): Promise<StageResult> {
+  const db = ctx.db<typeof schema>();
+  try {
+    const page = await fetchSiblisSectorPage();
+    const existing = await db
+      .select({ id: schema.sectorValuation.id })
+      .from(schema.sectorValuation)
+      .where(and(eq(schema.sectorValuation.kind, "monthly"), eq(schema.sectorValuation.date, page.monthEnd)));
+    if (existing.length >= 11) {
+      return {
+        fetched: 0,
+        errors: [],
+        summary: `板块估值（Siblis）：${page.monthLabel}月末快照已保存（11 板块），跳过拉取`,
+      };
+    }
+    const monthlySource = `Siblis Research 月末 ${page.monthLabel}`;
+    let written = 0;
+    for (const r of page.monthly) {
+      await db
+        .insert(schema.sectorValuation)
+        .values({
+          sectorKey: r.sectorKey,
+          date: page.monthEnd,
+          kind: "monthly",
+          trailingPe: r.trailingPe,
+          forwardPeSiblis: r.forwardPeSiblis,
+          impliedGrowth: r.impliedGrowth,
+          growth1y: r.growth1y,
+          growth3y: r.growth3y,
+          growth5y: r.growth5y,
+          source: monthlySource,
+        })
+        .onConflictDoUpdate({
+          target: [schema.sectorValuation.sectorKey, schema.sectorValuation.date, schema.sectorValuation.kind],
+          set: {
+            trailingPe: r.trailingPe,
+            forwardPeSiblis: r.forwardPeSiblis,
+            impliedGrowth: r.impliedGrowth,
+            growth1y: r.growth1y,
+            growth3y: r.growth3y,
+            growth5y: r.growth5y,
+            source: monthlySource,
+          },
+        });
+      written++;
+    }
+    for (const r of page.yearend) {
+      await db
+        .insert(schema.sectorValuation)
+        .values({ sectorKey: r.sectorKey, date: r.date, kind: "yearend", trailingPe: r.trailingPe, source: "Siblis Research 年终值" })
+        .onConflictDoUpdate({
+          target: [schema.sectorValuation.sectorKey, schema.sectorValuation.date, schema.sectorValuation.kind],
+          set: { trailingPe: r.trailingPe, source: "Siblis Research 年终值" },
+        });
+      written++;
+    }
+    return {
+      fetched: written,
+      errors: [],
+      summary: `板块估值（Siblis）：${page.monthLabel}月末快照 11 板块 + 年终 TTM PE ${page.yearend.length} 行已保存`,
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { fetched: 0, errors: [`板块估值（Siblis）: ${msg}`], summary: "板块估值（Siblis）：拉取失败，旧数据保留" };
+  }
+}
+
 // D-Lock: at most one refresh run at a time, server-wide. The client
 // already pools 5 stage calls per run (runStagePool), so the guard must
 // tell "same run" from "another run": callers pass runId + runTotal;
@@ -8469,6 +9292,7 @@ const STAGE_RUNNERS: Record<string, (ctx: Ctx, rebuild: boolean) => Promise<Stag
   "cloud-cn": (ctx, rebuild) => stageCloud(ctx, "cn", rebuild),
   chronicle: (ctx, rebuild) => stageChronicle(ctx, rebuild),
   "ai-hardware": stageAiHardware,
+  "sector-valuation": (ctx) => stageSectorValuation(ctx),
 };
 
 // Display names for stage ids (mirrors the client's REFRESH_STAGES
@@ -8492,6 +9316,7 @@ const STAGE_LABELS: Record<string, string> = {
   "cloud-cn": "云图 · A股",
   chronicle: "美股编年史",
   "ai-hardware": "AI 硬件现货价格",
+  "sector-valuation": "板块估值（Siblis）",
   all: "全量刷新",
   legacy: "历史刷新",
 };
@@ -8563,7 +9388,7 @@ const seedCdbGovResponse = z.object({
 
 async function dataVersion(ctx: Ctx): Promise<string> {
   const db = ctx.db<typeof schema>();
-  const [rl, sp, fp, ce, cs, ch, fa, an] = await Promise.all([
+  const [rl, sp, fp, ce, cs, ch, fa, an, sv] = await Promise.all([
     db.select({ m: max(schema.refreshLog.id) }).from(schema.refreshLog),
     db.select({ c: count(), m: max(schema.seriesPoints.id) }).from(schema.seriesPoints),
     db.select({ m: max(schema.forwardPe.id) }).from(schema.forwardPe),
@@ -8572,6 +9397,7 @@ async function dataVersion(ctx: Ctx): Promise<string> {
     db.select({ c: count(), m: max(schema.chronicleData.updatedAt) }).from(schema.chronicleData),
     db.select({ c: count(), m: max(schema.fibAnchors.updatedAt) }).from(schema.fibAnchors),
     db.select({ c: count(), m: max(schema.aiNews.id) }).from(schema.aiNews),
+    db.select({ c: count(), m: max(schema.sectorValuation.id) }).from(schema.sectorValuation),
   ]);
   const parts: (string | number | null | undefined)[] = [
     rl[0]?.m,
@@ -8588,6 +9414,8 @@ async function dataVersion(ctx: Ctx): Promise<string> {
     fa[0]?.m,
     an[0]?.c,
     an[0]?.m,
+    sv[0]?.c,
+    sv[0]?.m,
   ];
   return parts.map((p) => (p == null ? "" : String(p))).join("|");
 }
@@ -8617,9 +9445,13 @@ function commitDashboardMemo(windowDays: number, version: string, value: Dashboa
   }
   return value;
 }
+
 type ChroniclePayload = {
   hasData: boolean;
   generatedAt: string;
+  // Data cutoff date (YYYY-MM-DD) of the static library = generatedAt's
+  // date part; "" when the manifest has not landed.
+  asOf: string;
   storedCount: number;
   siteTotal: number;
   datasets: Record<string, unknown>;
@@ -8681,7 +9513,7 @@ export const Actions = {
       await db.insert(schema.refreshLog).values({
         stage: "all",
         status,
-        detail: errors.length ? errors.join("；") : `成功更新 ${fetched} 条序列`,
+        detail: errors.length ? dedupeErrors(errors).join("；") : `成功更新 ${fetched} 条序列`,
       });
       await pruneRefreshLog(ctx);
       ctx.invalidateQueries();
@@ -8689,7 +9521,7 @@ export const Actions = {
           ok: fetched > 0,
           updatedAt: new Date().toISOString(),
           fetchedSeries: fetched,
-          errors,
+          errors: dedupeErrors(errors),
           skipped: false,
         };
       } finally {
@@ -8699,10 +9531,10 @@ export const Actions = {
   }),
 
   refreshStage: defineAction({
-    description: "分块刷新一个数据模块（行情/收益率/资金面/两融成交/融资余额/恐惧与贪婪/华尔街/日历/云图/编年史/AI 硬件现货）：只拉这一块、拉到就入库，失败保留旧数据并记录原因。历史序列默认增量刷新（只拉尾巴并回报追加/跳过点数），rebuild=true 时全量重建该分块。前端点刷新时逐块调用，逐块渲染。",
+    description: "分块刷新一个数据模块（行情/收益率/资金面/两融成交/融资余额/恐惧与贪婪/华尔街/日历/云图/编年史/AI 硬件现货/板块估值）：只拉这一块、拉到就保存，失败保留旧数据并记录原因。历史序列默认增量刷新（只拉尾巴并回报追加/跳过点数），rebuild=true 时全量重建该分块。前端点刷新时逐块调用，逐块渲染。",
     privileged: [privileged.fetchFinraMargin],
     request: z.object({
-      stage: z.enum(["prices", "yields", "extras", "margin", "feargreed", "pcr", "pe", "money", "wallst", "calendar", "cloud-us", "cloud-ndx", "cloud-dow", "cloud-rut", "cloud-cn", "chronicle", "ai-hardware"]),
+      stage: z.enum(["prices", "yields", "extras", "margin", "feargreed", "pcr", "pe", "money", "wallst", "calendar", "cloud-us", "cloud-ndx", "cloud-dow", "cloud-rut", "cloud-cn", "chronicle", "ai-hardware", "sector-valuation"]),
       rebuild: z.boolean().optional(),
       // D-Lock: identifies the refresh run this stage belongs to, so the
       // server can tell this run's 5 pooled lanes from another run.
@@ -8746,7 +9578,7 @@ export const Actions = {
           stage: args.stage,
           updatedAt: new Date().toISOString(),
           fetched: r.fetched,
-          errors: r.errors,
+          errors: dedupeErrors(r.errors),
           summary: r.summary ?? "",
           skipped: false,
         };
@@ -8759,7 +9591,7 @@ export const Actions = {
   }),
 
   setFredApiKey: defineAction({
-    description: "把 FRED API 密钥写入服务端密钥表（server_secrets，仅服务端动作可读；任何动作都不返回它，它不进日志、页面与构建产物），随后立即刷新一次华尔街分块验证可用。密钥轮换时以新值再调用一次即可覆盖。",
+    description: "把美联储经济数据库密钥写入服务端密钥表（仅服务端可读，任何页面都不返回它），随后立即刷新一次华尔街分块验证可用。密钥轮换时以新值再调用一次即可覆盖。",
     request: z.object({ key: z.string().trim().min(16).max(128) }),
     response: setFredKeyResponse,
     handler: async (ctx, args): Promise<z.infer<typeof setFredKeyResponse>> => {
@@ -8782,7 +9614,7 @@ export const Actions = {
         const r = await stageWallst(ctx, false);
         await writeStageLog(ctx, "wallst", r);
         ctx.invalidateQueries();
-        return { ok: true, fetched: r.fetched, errors: r.errors };
+        return { ok: true, fetched: r.fetched, errors: dedupeErrors(r.errors) };
       } finally {
         finishRefreshStage(runId);
       }
@@ -8790,7 +9622,7 @@ export const Actions = {
   }),
 
   setBeaApiKey: defineAction({
-    description: "把 BEA API 密钥写入服务端密钥表（server_secrets，仅服务端动作可读；任何动作都不返回它，它不进日志、页面与构建产物），随后立即刷新一次华尔街分块验证可用（企业利润改走 BEA 直连）。密钥轮换时以新值再调用一次即可覆盖。",
+    description: "把 BEA 密钥写入服务端密钥表（仅服务端可读，任何页面都不返回它），随后立即刷新一次华尔街分块验证可用（企业利润改走 BEA 直连）。密钥轮换时以新值再调用一次即可覆盖。",
     request: z.object({ key: z.string().trim().min(16).max(128) }),
     response: setFredKeyResponse,
     handler: async (ctx, args): Promise<z.infer<typeof setFredKeyResponse>> => {
@@ -8813,7 +9645,7 @@ export const Actions = {
         const r = await stageWallst(ctx, false);
         await writeStageLog(ctx, "wallst", r);
         ctx.invalidateQueries();
-        return { ok: true, fetched: r.fetched, errors: r.errors };
+        return { ok: true, fetched: r.fetched, errors: dedupeErrors(r.errors) };
       } finally {
         finishRefreshStage(runId);
       }
@@ -8821,7 +9653,7 @@ export const Actions = {
   }),
 
   seedCdbGovSpread: defineAction({
-    description: "国开债−国债 10Y 利差月度序列（cdbgov10y）的一次性种子入库：已存 ≥60 点时直接返回现状、绝不覆盖；否则优先从中债收益率曲线现拉 61 个月末点（国债腿走 pbc historyQuery、国开腿走主站曲线详情页），现拉失败或点数不足时回退到用户 2026-11-20 已核实的中债月末 CSV 利差点（61 点）。日常更新走收益率分块刷新，不经此动作。",
+    description: "国开债−国债 10Y 利差月度序列（cdbgov10y）的一次性保存历史数据：已存 ≥60 点时直接返回现状、绝不覆盖；否则优先从中债收益率曲线现拉 61 个月末点（国债腿走 pbc historyQuery、国开腿走主站曲线详情页），现拉失败或点数不足时回退到内置的 2026-11-20 中债月末 CSV 利差点（61 点）。日常更新走收益率分块刷新，不经此动作。",
     request: z.object({}),
     response: seedCdbGovResponse,
     handler: async (ctx): Promise<z.infer<typeof seedCdbGovResponse>> => {
@@ -8917,6 +9749,69 @@ export const Actions = {
     },
   }),
 
+  recordSectorValuationRows: defineAction({
+    description: "批量录入板块估值行（Siblis 口径）：kind=monthly 为月末快照（TTM PE / Siblis 前瞻 PE / 隐含增速 / 1·3·5 年盈利增速），kind=yearend 为 12 月年终 TTM PE（源头为负值的年份 trailingPe 传 null，页面显示「负值」、算 10 年均值时排除）。同一 (sectorKey, date, kind) 覆盖旧值；行数据由调用方在参数里逐行给出，服务端不内置任何数值。FactSet 前瞻 PE 不走这里——它在 forward_pe 表（recordForwardPeRows）。",
+    request: z.object({
+      rows: z
+        .array(
+          z.object({
+            sectorKey: z.enum(["xlb", "xlc", "xle", "xlf", "xli", "xlk", "xlp", "xlre", "xlu", "xlv", "xly"]),
+            date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+            kind: z.enum(["monthly", "yearend"]),
+            trailingPe: z.number().min(-100).max(200).nullable().optional(),
+            forwardPeSiblis: z.number().min(0).max(200).nullable().optional(),
+            impliedGrowth: z.number().min(-200).max(500).nullable().optional(),
+            growth1y: z.number().min(-200).max(500).nullable().optional(),
+            growth3y: z.number().min(-200).max(500).nullable().optional(),
+            growth5y: z.number().min(-200).max(500).nullable().optional(),
+            source: z.string().min(1).max(120),
+          }),
+        )
+        .min(1)
+        .max(300),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      written: z.number(), // rows upserted by this call
+      total: z.number(), // total rows now stored in sector_valuation
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      for (const r of args.rows) {
+        const values = {
+          sectorKey: r.sectorKey,
+          date: r.date,
+          kind: r.kind,
+          trailingPe: r.trailingPe ?? null,
+          forwardPeSiblis: r.forwardPeSiblis ?? null,
+          impliedGrowth: r.impliedGrowth ?? null,
+          growth1y: r.growth1y ?? null,
+          growth3y: r.growth3y ?? null,
+          growth5y: r.growth5y ?? null,
+          source: r.source,
+        };
+        await db
+          .insert(schema.sectorValuation)
+          .values(values)
+          .onConflictDoUpdate({
+            target: [schema.sectorValuation.sectorKey, schema.sectorValuation.date, schema.sectorValuation.kind],
+            set: {
+              trailingPe: values.trailingPe,
+              forwardPeSiblis: values.forwardPeSiblis,
+              impliedGrowth: values.impliedGrowth,
+              growth1y: values.growth1y,
+              growth3y: values.growth3y,
+              growth5y: values.growth5y,
+              source: values.source,
+            },
+          });
+      }
+      const all = await db.select().from(schema.sectorValuation);
+      ctx.invalidateQueries();
+      return { ok: true, written: args.rows.length, total: all.length };
+    },
+  }),
+
   getChronicle: defineAction({
     description:
       "读取美股编年史静态库（historyofmarket.com 开放 JSON，CC BY 4.0 署名）：世纪回报、估值锚点、危机节奏、内部骨骼、板块卷五个分卷的数据集。与 getDashboard 分开，只有打开编年史页才拉。",
@@ -8924,6 +9819,7 @@ export const Actions = {
     response: z.object({
       hasData: z.boolean(),
       generatedAt: z.string(),
+      asOf: z.string(), // 数据截点日期 = generatedAt 的日期部分；"" = 未保存
       storedCount: z.number(), // datasets actually ingested into this console
       siteTotal: z.number(), // datasets the source site publishes (manifest length at last refresh; 0 = not yet recorded)
       datasets: z.record(z.string(), z.unknown()),
@@ -8946,14 +9842,16 @@ export const Actions = {
           if (r.key === "_manifest") {
             generatedAt = typeof parsed.generated_at === "string" ? parsed.generated_at : "";
             siteTotal = typeof parsed.total === "number" ? parsed.total : 0;
-          } else if (parsed.data !== undefined) datasets[r.key] = parsed.data;
+          } else if (parsed.data !== undefined) datasets[r.key] = sanitizeChronicleDataset(r.key, parsed.data);
         } catch {
           // Corrupt row: skip it; the next refresh rewrites it.
         }
       }
+      reconcileChroniclePe(datasets);
       const value: ChroniclePayload = {
         hasData: Object.keys(datasets).length > 0,
         generatedAt,
+        asOf: generatedAt.slice(0, 10),
         storedCount: Object.keys(datasets).length,
         siteTotal,
         datasets,
@@ -9024,17 +9922,52 @@ export const Actions = {
       key: z.string().min(1).max(40),
       windowDays: z.number().int().min(60).max(100000).optional(),
     }),
-    response: z.object({ chart: z.array(chartPtZ) }),
+    response: z.object({ chart: z.array(chartPtZ), dataNote: z.string() }),
     async handler(ctx, args) {
       const windowDays = args.windowDays ?? 500;
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.seriesPoints)
-        .where(eq(schema.seriesPoints.seriesKey, args.key))
-        .orderBy(asc(schema.seriesPoints.date));
-      const pts = rows.slice(-windowDays);
-      return { chart: pts.map((p) => ({ d: p.date, v: p.value, ...(p.partial === 1 ? { partial: true } : {}) })) };
+      // Series-key aliases (v2.8): card keys that are computed series
+      // rather than stored keys resolve here instead of returning an
+      // empty chart. turnover = 沪市成交额 + 深市成交额 (same sum the
+      // cnMoney card uses); margin/southbound are stored under their
+      // own keys already.
+      const ALIASES: Record<string, string[]> = { turnover: ["sseamt", "szamt"] };
+      const loadKey = async (key: string): Promise<Pt[]> => {
+        const rows = await db
+          .select()
+          .from(schema.seriesPoints)
+          .where(eq(schema.seriesPoints.seriesKey, key))
+          .orderBy(asc(schema.seriesPoints.date));
+        return rows.map((r) => ({ date: r.date, value: r.value, volume: r.volume, partial: r.partial === 1 }));
+      };
+      let pts: Pt[];
+      let dataNote = "";
+      const alias = ALIASES[args.key];
+      if (alias) {
+        const legs = await Promise.all(alias.map(loadKey));
+        const legMaps = legs.slice(1).map((leg) => new Map(leg.map((pt) => [pt.date, pt.value])));
+        pts = [];
+        for (const pt of legs[0] ?? []) {
+          let sum = pt.value;
+          let ok = true;
+          for (const m of legMaps) {
+            const v = m.get(pt.date);
+            if (v === undefined) { ok = false; break; }
+            sum += v;
+          }
+          if (ok) pts.push({ date: pt.date, value: Math.round(sum * 10) / 10, volume: null });
+        }
+      } else {
+        pts = await loadKey(args.key);
+        const cfg = PRICE_SERIES.find((c) => c.key === args.key);
+        if (cfg) {
+          const cleaned = cleanPriceSeries(cfg, pts);
+          pts = cleaned.pts;
+          dataNote = cleaned.note;
+        }
+      }
+      const win = pts.slice(-windowDays);
+      return { chart: win.map((pt) => ({ d: pt.date, v: pt.value, ...(pt.partial ? { partial: true } : {}) })), dataNote };
     },
   }),
 
@@ -9076,12 +10009,26 @@ export const Actions = {
       // rows (D-P2-5): a block with no staged row of its own shows
       // 尚未分块刷新 instead of borrowing the full-refresh time.
       const stageSeen = new Set<string>();
+      const stageLastOk = new Map<string, string>();
+      for (const l of logs) {
+        const st = l.stage || "legacy";
+        if (l.status === "ok" && !stageLastOk.has(st)) stageLastOk.set(st, l.finishedAt.toISOString());
+      }
       const stages: z.infer<typeof dashboardResponse>["stages"] = [];
       for (const l of logs) {
         const st = l.stage || "legacy";
         if (stageSeen.has(st)) continue;
         stageSeen.add(st);
-        stages.push({ stage: st, finishedAt: l.finishedAt.toISOString(), status: l.status, detail: l.detail });
+        const errors = l.status === "ok" ? [] : dedupeErrors(l.detail.split("；"));
+        stages.push({
+          stage: st,
+          finishedAt: l.finishedAt.toISOString(),
+          status: l.status,
+          detail: l.detail,
+          errors,
+          category: errors.length > 0 ? errorCategory(l.detail) : "",
+          lastOkAt: stageLastOk.get(st) ?? null,
+        });
       }
       // Overview refresh health aggregates each stage's NEWEST log row
       // — never just the single newest row overall. Retrying one block
@@ -9099,7 +10046,7 @@ export const Actions = {
           ? "partial"
           : "ok";
       const aggRefreshDetail = unhealthy
-        .map((s) => `${STAGE_LABELS[s.stage] ?? s.stage}（${s.status === "error" ? "失败" : "部分失败"}）：${s.detail}`)
+        .map((s) => `${STAGE_LABELS[s.stage] ?? s.stage}（${s.status === "error" ? "失败" : "部分失败"}）：${s.errors.join("；") || s.detail}`)
         .join("；");
       const covMap = await seriesCoverage(ctx);
       const cloudCountRows = await db
@@ -9158,6 +10105,14 @@ export const Actions = {
         spots: AI_HW_SPOTS.map((s) => {
           const pts = all.get(s.key) ?? [];
           const last = pts[pts.length - 1];
+          const reportedDate = aiSpotMeta[s.key]?.reportedDate ?? "";
+          // Capacity caliber: spec codes are Gb (gigabits) per chip.
+          const capMatch = s.name.match(/(\d+(?:\.\d+)?)\s*(Gb|Tb)/);
+          const capacityGb = capMatch ? Number(capMatch[1]) * (capMatch[2] === "Tb" ? 1024 : 1) : 0;
+          const capacityGB = capacityGb / 8;
+          const lagDays = /^\d{4}-\d{2}-\d{2}$/.test(reportedDate)
+            ? Math.max(0, daysBetween(reportedDate, bjTodayCached()))
+            : null;
           return {
             key: s.key,
             name: s.name,
@@ -9165,11 +10120,44 @@ export const Actions = {
             unit: s.unit,
             value: last ? last.value : null,
             date: last ? last.date : "",
-            reportedDate: aiSpotMeta[s.key]?.reportedDate ?? "",
+            reportedDate,
             changePct: aiChangePct(pts),
             points: pts.length,
+            capacityGb,
+            capacityGB,
+            pricePerGB: last && capacityGB > 0 ? Math.round((last.value / capacityGB) * 100) / 100 : null,
+            unitNote: capacityGb > 0
+              ? `规格 ${capacityGb}Gb = ${capacityGB}GB/颗，价格为每颗颗粒价（不是每 GB、也不是内存条/模组价）；折合每 GB 约 ${last && capacityGB > 0 ? (last.value / capacityGB).toFixed(2) : "—"} 美元`
+              : "价格为每颗颗粒价（不是每 GB、也不是模组价）",
+            lagDays,
+            lagLabel: lagDays === null
+              ? "报价日期暂缺，滞后天数未知"
+              : lagDays === 0
+                ? `报价日期 ${reportedDate}（今日）`
+                : `报价日期 ${reportedDate}，已滞后 ${lagDays} 天${lagDays >= 14 ? "（报价明显滞后，勿当今日现货价）" : ""}`,
           };
-        }),
+        }).concat((() => {
+          // v2.9 sixth spot card: equal-weight average snapshot change
+          // of the five real specs (derived, labelled as such — not a
+          // price). Keeps the spots grid at 6 = 2 full rows.
+          const rows = AI_HW_SPOTS.map((sp) => {
+            const pts = all.get(sp.key) ?? [];
+            return { changePct: aiChangePct(pts), points: pts.length, date: pts[pts.length - 1]?.date ?? "", reportedDate: aiSpotMeta[sp.key]?.reportedDate ?? "" };
+          });
+          const chgs = rows.map((r) => r.changePct).filter((v): v is number => v != null);
+          const avg = chgs.length ? Math.round((chgs.reduce((a, b) => a + b, 0) / chgs.length) * 100) / 100 : null;
+          const maxDate = rows.map((r) => r.date).sort().pop() ?? "";
+          const maxReported = rows.map((r) => r.reportedDate).sort().pop() ?? "";
+          return [{
+            key: "storage_breadth", name: "存储现货综合（5 规格等权）",
+            spec: "DDR5/DDR4/NAND 五个规格较上一快照涨跌的等权平均（派生指标，不是价格）",
+            unit: "%", value: null, date: maxDate, reportedDate: maxReported,
+            changePct: avg, points: Math.min(...rows.map((r) => r.points)),
+            capacityGb: 0, capacityGB: 0, pricePerGB: null,
+            unitNote: chgs.length ? `由 ${chgs.length} 个有涨跌读数的规格等权平均；正数 = 现货整体在涨价，负数 = 整体在降价。单规格价格看前五张卡。` : "五个规格尚无可比的上一快照，综合涨跌暂缺。",
+            lagDays: null, lagLabel: maxReported ? `最新报价日 ${maxReported}（五规格中最晚者）` : "",
+          }];
+        })()),
         gpus: AI_HW_GPUS.map((g) => {
           const pts = all.get(g.key) ?? [];
           const last = pts[pts.length - 1];
@@ -9190,6 +10178,44 @@ export const Actions = {
         news: aiNewsRows.map((r) => ({ title: r.title, url: r.url, date: r.publishedDate, source: r.source })),
       };
 
+      // 板块估值 (v126): read-only over sector_valuation — the
+      // sector-valuation stage and recordSectorValuationRows are the
+      // only writers. fwdPe / spx are patched in further below from
+      // the instruments (the single forward_pe read path), so this
+      // block never re-reads that table.
+      const svRows = await db.select().from(schema.sectorValuation).orderBy(asc(schema.sectorValuation.date));
+      const sectorValuation: DashboardPayload["sectorValuation"] = {
+        spx: { ttmPe: null, fwdPe: null },
+        sectors: SECTOR_VAL_DEFS.map((def) => {
+          const rows = svRows.filter((r) => r.sectorKey === def.key);
+          const monthlyRows = rows.filter((r) => r.kind === "monthly");
+          const m = monthlyRows[monthlyRows.length - 1];
+          const ye = rows.filter((r) => r.kind === "yearend");
+          const vals = ye.map((r) => r.trailingPe).filter((v): v is number => v !== null);
+          return {
+            key: def.key,
+            name: def.name,
+            short: def.short,
+            monthly: m
+              ? {
+                  date: m.date,
+                  trailingPe: m.trailingPe,
+                  forwardPeSiblis: m.forwardPeSiblis,
+                  impliedGrowth: m.impliedGrowth,
+                  growth1y: m.growth1y,
+                  growth3y: m.growth3y,
+                  growth5y: m.growth5y,
+                  source: m.source,
+                }
+              : null,
+            mean10y: vals.length > 0 ? Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100) / 100 : null,
+            mean10yN: vals.length,
+            yearend: ye.map((r) => ({ d: r.date, v: r.trailingPe })),
+            fwdPe: null,
+          };
+        }),
+      };
+
       if (all.size === 0) {
         const emptyResult: DashboardPayload = {
           hasData: false,
@@ -9198,6 +10224,8 @@ export const Actions = {
           coverage: [],
           stages,
           updatedAt: null,
+          asOf: "",
+          signalCounts: { total: 0, valid: 0, missing: 0 },
           refreshStatus: "never",
           refreshDetail: "",
           hero: [],
@@ -9212,12 +10240,18 @@ export const Actions = {
           fred: [],
           realRateLast: null,
           macroFred: [],
+          dividend: [],
+          sectorDivYield: [],
+          goldRealRate: { status: "missing", value: null, date: "", points: 0, note: "实际利率尚未取得，等第一次刷新后自动补上" },
+          wallstStatus: [],
+          macroStatus: [],
           cnMoney: [],
           marginCn: null,
           marginUs: null,
           fearGreed: null,
           bottomTop: null,
           aiHardware,
+          sectorValuation,
           style: [],
           seasonality: [],
           breadth: [],
@@ -9253,6 +10287,136 @@ export const Actions = {
         if (inst) {
           instruments.push(inst);
           byKey.set(cfg.key, inst);
+        }
+      }
+
+      // Unified sector excess (v2.8): every member of a ranking group
+      // is measured against the SAME benchmark over the SAME common
+      // start/end dates (intersection of all members + benchmark,
+      // last common date and 63 common trading days before it), so
+      // the ranking never mixes windows or benchmarks. The
+      // relstrength indicator's value/date are overwritten with this
+      // unified reading (its history/percentile keep the aligned
+      // series caliber, which now matches: simple excess in pp).
+      for (const group of [
+        { assets: ["ussec", "usdiv"], benchKey: "spx" },
+        { assets: ["cnsec"], benchKey: "csi300" },
+      ]) {
+        const members = instruments.filter((i) => group.assets.includes(i.asset));
+        const benchPts = all.get(group.benchKey) ?? [];
+        if (members.length === 0 || benchPts.length < 70) continue;
+        const benchMap = new Map(benchPts.map((pt) => [pt.date, pt.value]));
+        let common: string[] | null = null;
+        const memberMaps = new Map<string, Map<string, number>>();
+        for (const m of members) {
+          const pts = all.get(m.key) ?? [];
+          const mp = new Map(pts.map((pt) => [pt.date, pt.value]));
+          memberMaps.set(m.key, mp);
+          const dates = pts.map((pt) => pt.date).filter((d) => benchMap.has(d));
+          common = common === null ? dates : common.filter((d) => mp.has(d));
+        }
+        if (!common || common.length < 70) continue;
+        const toDate = common[common.length - 1]!;
+        const fromDate = common[common.length - 64]!;
+        const benchFrom = benchMap.get(fromDate) ?? 0;
+        const benchTo = benchMap.get(toDate) ?? 0;
+        if (!(benchFrom > 0) || !(benchTo > 0)) continue;
+        const benchRet = (benchTo / benchFrom - 1) * 100;
+        const benchName = PRICE_SERIES.find((c) => c.key === group.benchKey)?.name ?? group.benchKey;
+        for (const m of members) {
+          const mp = memberMaps.get(m.key)!;
+          const ownFrom = mp.get(fromDate) ?? 0;
+          const ownTo = mp.get(toDate) ?? 0;
+          if (!(ownFrom > 0) || !(ownTo > 0)) continue;
+          const ownRet = (ownTo / ownFrom - 1) * 100;
+          const excess = Math.round((ownRet - benchRet) * 100) / 100;
+          m.sectorExcess = {
+            excessPct: excess,
+            ownReturnPct: Math.round(ownRet * 100) / 100,
+            benchmarkReturnPct: Math.round(benchRet * 100) / 100,
+            benchmarkKey: group.benchKey,
+            benchmarkName: benchName,
+            fromDate,
+            toDate,
+            tradingDays: 63,
+          };
+          m.benchmarkKey = group.benchKey;
+          m.benchmarkName = benchName;
+          const rs = m.indicators.find((i) => i.key === "relstrength");
+          if (rs) {
+            rs.value = excess;
+            rs.date = toDate;
+            rs.state = excess > 0 ? "跑赢基准" : excess < 0 ? "跑输基准" : "与基准持平";
+            rs.note = `统一口径：全组同一基准（${benchName}）、同一窗口 ${fromDate} 至 ${toDate}（63 个交易日），自身涨跌 ${ownRet.toFixed(1)}% 减基准涨跌 ${benchRet.toFixed(1)}% = 超额 ${excess.toFixed(1)} 个百分点。`;
+            rs.windowFrom = fromDate;
+            rs.windowTo = toDate;
+            rs.windowLabel = `统一窗口 ${fromDate} 至 ${toDate}（63 个交易日，基准 ${benchName}）`;
+          }
+        }
+      }
+
+      // Sector dividend yields (v2.9): dy_sec_* weekly points stored by
+      // the PE stage, first display on the sector-valuation page.
+      const sectorDivYield: DashboardPayload["sectorDivYield"] = SECTOR_VAL_DEFS.map((def) => {
+        const pts = all.get(`dy_sec_${def.key}`) ?? [];
+        const last = pts[pts.length - 1];
+        return {
+          key: def.key, name: def.name,
+          divYieldPct: last ? last.value : null,
+          date: last ? last.date : "", points: pts.length,
+        };
+      });
+
+      // Dividend block (v2.8): US dividend ETFs read the dy_/divrate_
+      // series stored by the PE stage's Yahoo quote batch; CN dividend
+      // ETFs read the CSI official index dividend yields (divlowdy /
+      // divdy). Payout calendar: only the latest observed ex-dividend
+      // month is known from the quote — the full calendar is labelled
+      // missing instead of being invented.
+      const dividend: DashboardPayload["dividend"] = [];
+      {
+        let divMeta: Record<string, { exDividendDate?: string; dividendDate?: string }> = {};
+        try {
+          const rows = await db.select().from(schema.chronicleData).where(eq(schema.chronicleData.key, "_dividend_meta"));
+          if (rows[0]) divMeta = JSON.parse(rows[0].payload) as typeof divMeta;
+        } catch { divMeta = {}; }
+        const cnDyKey: Record<string, string> = { sec_divlow: "divlowdy", sec_div: "divdy" };
+        for (const cfg of PRICE_SERIES.filter((c) => c.asset === "usdiv" || c.key === "sec_divlow" || c.key === "sec_div")) {
+          const isCn = cfg.asset === "cnsec";
+          const dyPts = all.get(isCn ? (cnDyKey[cfg.key] ?? "") : `dy_${cfg.key}`) ?? [];
+          const drPts = isCn ? [] : (all.get(`divrate_${cfg.key}`) ?? []);
+          const dyLast = dyPts[dyPts.length - 1];
+          const drLast = drPts[drPts.length - 1];
+          const exDate = divMeta[cfg.key]?.exDividendDate ?? "";
+          const payoutMonths = /^\d{4}-(\d{2})-\d{2}$/.test(exDate) ? [Number(exDate.slice(5, 7))] : [];
+          const stale = dyLast ? (staleDaysFor(dyLast.date) ?? 0) > 45 : false;
+          const item: DashboardPayload["dividend"][number] = {
+            key: cfg.key,
+            name: cfg.name,
+            asset: cfg.asset,
+            assetLabel: assetLabelOf(cfg.asset),
+            divYieldPct: dyLast ? dyLast.value : null,
+            ttmDividendPerShare: drLast ? drLast.value : null,
+            currency: isCn ? "人民币" : "美元",
+            date: dyLast?.date ?? "",
+            source: isCn
+              ? "中证指数官网每日估值文件（跟踪指数股息率1/总股本口径）"
+              : "Yahoo Finance 报价（近 12 个月股息率/每股股息，周度保存）",
+            exDividendDate: exDate,
+            payoutMonths,
+            payoutNote: payoutMonths.length
+              ? `仅观测到最近一次除息日 ${exDate}（${payoutMonths[0]} 月）；完整派息月历暂无数据源，未推测其余月份`
+              : "派息月历暂无数据源（未观测到除息日），不推测派息月份",
+            status: !dyLast ? "missing" : stale ? "stale" : "ok",
+            statusNote: !dyLast
+              ? (isCn ? "股息率尚未取得：等下一次刷新拉到中证官网估值文件后自动补上" : "股息率尚未取得：等下一次刷新（估值分块）拉到报价后自动补上")
+              : stale
+                ? `股息率数据停在 ${dyLast.date}，已超过 45 天未更新，仅作参考`
+                : "",
+          };
+          dividend.push(item);
+          const inst = byKey.get(cfg.key);
+          if (inst) inst.dividend = item;
         }
       }
 
@@ -9384,6 +10548,29 @@ export const Actions = {
           attachFwd([`sec_${sec}`], `fwd_${sec}`);
         }
       }
+      // 板块估值 (v126): reuse the fwdPe objects just attached to the
+      // sec_* instruments — the forward_pe table is read exactly once
+      // (above) for the whole dashboard. The S&P 500 comparison row
+      // reuses spx's own TTM PE history + fwdPe the same way.
+      {
+        for (const s of sectorValuation.sectors) {
+          s.fwdPe = byKey.get(`sec_${s.key}`)?.fwdPe ?? null;
+        }
+        const spxInst = byKey.get("spx");
+        sectorValuation.spx = {
+          ttmPe: spxInst?.peHist
+            ? {
+                value: spxInst.peHist.current,
+                date: spxInst.peHist.lastDate,
+                percentile: spxInst.peHist.percentile,
+                median: spxInst.peHist.median,
+                n: spxInst.peHist.n,
+                source: spxInst.peHist.source,
+              }
+            : null,
+          fwdPe: spxInst?.fwdPe ?? null,
+        };
+      }
       for (const key of PE_NO_DATA_KEYS) {
         const inst = byKey.get(key);
         if (inst) inst.peNoData = true;
@@ -9391,7 +10578,7 @@ export const Actions = {
       // SPDR sectors + US dividend ETFs (part 2): weekly Yahoo
       // trailingPE accumulation — same 5y percentile rule and
       // cadence "周度" once the sample reaches 8; before that the
-      // card shows 积累中, not 暂无历史 PE 数据 (peNoData is cleared
+      // card shows 样本积累中, not 暂无历史 PE 数据 (peNoData is cleared
       // here for any key that has accumulation points at all). The
       // source label says plainly this is Yahoo current prints, not
       // official. indexName names the tracked S&P 500 sector index
@@ -9428,7 +10615,7 @@ export const Actions = {
       // spread) as its valuation block, computed from the same stored
       // series and the same display window as every other card.
       //   tlt → US 30Y (its duration is 20y+; 30Y is the closest stored
-      //   tenor), ief → US 10Y, hyg → HY OAS (FRED fredhy; when FRED
+      //   tenor), ief → US 10Y, hyg → HY OAS (美联储经济数据库 fredhy; when 美联储经济数据库
       //   has not landed, the HYG/IEF price-ratio proxy the 华尔街 page
       //   already uses — labelled as a proxy, never as the spread),
       //   511010 → CN 5Y, 511260 → CN 10Y, 511520 → CN 10Y as the
@@ -9454,7 +10641,7 @@ export const Actions = {
         attachYield("ief", yieldStatsFor("us10y"), "美国 10 年国债收益率");
         const hyStats = yieldStatsFor("fredhy");
         if (hyStats) {
-          attachYield("hyg", hyStats, "美国高收益债利差 HY OAS（FRED）");
+          attachYield("hyg", hyStats, "美国高收益债利差 HY OAS（美联储经济数据库）");
         } else {
           // HYG/IEF ratio proxy: ratio low = credit sold off = spreads
           // wide = credit cheap. The ratio is a relative PRICE, so its
@@ -9591,6 +10778,8 @@ export const Actions = {
           "曲线中长端这一截的陡峭程度。这一段走陡，通常是长端在反映增长/通胀预期或长债供给压力；走平则是长端被买盘压住（比如保险、理财配置盘）。");
         spread("cnSeg30y10y", "中国 30年−10年 分段利差", "curvesegments", "cn30y", "cn10y",
           "超长端比长端多给的利息。30 年国债主要由保险和养老金这类“超长钱”定价：利差被压得很窄，说明超长钱在抢券；突然走阔，往往是超长债供给或止盈盘的信号。");
+        spread("cnSeg30y5y", "中国 30年−5年 分段利差", "curvesegments", "cn30y", "cn5y",
+          "超长端相对中段多给的利息，是“拉久期一共多赚多少”的总价：它把中长段和超长段两截加在一起。走阔说明长债整体在变便宜或中段被买盘压住；压到历史低位，说明为久期付的钱已经很薄。");
         spread("usSeg30y10y", "美国 30年−10年 分段利差", "curvesegments", "us30y", "us10y",
           "美债超长端溢价。财政赤字和长债供给是这一段的主导变量，走阔常被解读为市场在为美国财政的可持续性要价。");
       }
@@ -9690,6 +10879,15 @@ export const Actions = {
         moneyCard("fr001", "FR001 · 隔夜回购定盘利率", "repo", "fr001",
           (v) => (v >= 2.5 ? "隔夜资金紧张" : v >= 1.5 ? "隔夜资金正常" : "隔夜资金很松"),
           "借 1 天钱的价格，对突发流动性冲击最敏感。2013 年“钱荒”时隔夜利率一度冲到两位数；平时它突然跳升，往往是季末或突发缴款的信号。");
+        moneyCard("fdr001", "FDR001 / DR001 · 隔夜回购定盘利率（存款类机构）", "repo", "fdr001",
+          (v) => (v >= 2.2 ? "银行间隔夜资金偏紧" : v >= 1.4 ? "银行间隔夜资金中性" : "银行间隔夜资金宽松"),
+          "只统计银行等存款类机构之间隔夜借钱的价格，离央行隔夜逆回购政策利率最近。它和 FR001 的差，就是隔夜口径的流动性分层：差越大，非银隔夜借钱越贵。");
+        moneyCard("fr014", "FR014 · 14 天回购定盘利率（全市场）", "repo", "fr014",
+          (v) => (v >= 2.5 ? "两周期资金明显偏紧" : v >= 1.8 ? "两周期资金中性偏紧" : "两周期资金偏松"),
+          "借 14 天钱的全市场定盘价，跨月末、跨季末时最能看出机构愿不愿意为“熬过考核时点”多付钱。平时和 FR007 接近，时点前突然走高就是跨期资金在抢。");
+        moneyCard("fdr014", "FDR014 / DR014 · 14 天回购定盘利率（存款类机构）", "repo", "fdr014",
+          (v) => (v >= 2.2 ? "银行间两周期资金偏紧" : v >= 1.6 ? "银行间两周期资金中性" : "银行间两周期资金宽松"),
+          "银行之间借 14 天钱的价格。它比 DR007 更少受单日扰动，看它相对 DR007 的高低，能读出银行对未来两周资金面的预期：明显更高 = 预期要紧。");
         // Liquidity tiering spread: FR007 − FDR007
         if (fr007 && fdr007) {
           const dMap = new Map(fdr007.map((p) => [p.date, p.value]));
@@ -9813,14 +11011,80 @@ export const Actions = {
             date: goldPts[goldPts.length - 1]?.date ?? "",
             change: null,
             state: corr <= -0.3 ? "明显负相关（教科书关系成立）" : corr >= 0.3 ? "明显正相关（非常规状态）" : "关系不明显",
+            staleDays: staleDaysFor(goldPts[goldPts.length - 1]?.date ?? ""),
+            dataNote: "",
             note: "这张卡算的是金价与 10 年美债名义收益率变动的相关系数。教科书说法：名义收益率涨，黄金就跌，所以正常是负相关。但真正决定持有黄金机会成本的是实际利率——名义收益率上行若只是通胀预期走阔（实际利率没动），金价未必跌，两者会背离，所以这张卡须对照实际利率卡一起读。如果变成正相关，说明有更强的力量（如央行购金、避险）在推黄金，值得多看一眼。",
             stats: null,
             chart: [],
+            windowFrom: goldPts[Math.max(0, goldPts.length - 300)]?.date ?? "",
+            windowTo: goldPts[goldPts.length - 1]?.date ?? "",
+            windowCount: pairs.length,
+            windowLabel: `统计窗口 近 1 年日变动（共 ${pairs.length} 对）`,
           });
         }
       }
 
-      // Hero strip: CN 10Y + SPX + CSI300 + HSTECH + Gold
+      // Gold vs 10Y REAL rate correlation (the textbook driver; the
+      // nominal-yield card above is the cross-check, this is the main).
+      {
+        const realPts = all.get("fredreal10");
+        if (goldPts && realPts) {
+          const rMap = new Map(realPts.map((p) => [p.date, p.value]));
+          const pairs: { g: number; y: number }[] = [];
+          let prevG: number | null = null;
+          let prevY: number | null = null;
+          for (const p of goldPts.slice(-300)) {
+            const yv = rMap.get(p.date);
+            if (yv === undefined) continue;
+            if (prevG !== null && prevY !== null && prevG > 0) pairs.push({ g: (p.value - prevG) / prevG, y: yv - prevY });
+            prevG = p.value; prevY = yv;
+          }
+          if (pairs.length >= 60) {
+            const mg = pairs.reduce((a, b) => a + b.g, 0) / pairs.length;
+            const my = pairs.reduce((a, b) => a + b.y, 0) / pairs.length;
+            let cov = 0; let vg = 0; let vy = 0;
+            for (const pr of pairs) { cov += (pr.g - mg) * (pr.y - my); vg += (pr.g - mg) ** 2; vy += (pr.y - my) ** 2; }
+            const corr = vg > 0 && vy > 0 ? cov / Math.sqrt(vg * vy) : 0;
+            derived.push({
+              key: "goldRealCorr", name: "黄金与美债实际利率相关性（近1年）", method: "correlation",
+              value: Math.round(corr * 100) / 100, unit: "", decimals: 2,
+              date: goldPts[goldPts.length - 1]?.date ?? "", change: null,
+              state: corr <= -0.3 ? "明显负相关（实际利率是金价的主要对手，教科书关系成立）" : corr >= 0.3 ? "明显正相关（实际利率解释不了金价，另有力量在推）" : "关系不明显",
+              staleDays: staleDaysFor(goldPts[goldPts.length - 1]?.date ?? ""), dataNote: "",
+              note: "金价日涨跌与 10 年实际利率日变动的相关系数（近 1 年）。实际利率是持有黄金的机会成本：它上行，金价通常承压，所以正常是负相关。若变成正相关或接近 0，说明央行购金、避险等力量压过了利率逻辑——这时看实际利率卡预测金价会失灵，要改看购金与持仓数据。",
+              stats: null, chart: [],
+              windowFrom: goldPts[Math.max(0, goldPts.length - 300)]?.date ?? "",
+              windowTo: goldPts[goldPts.length - 1]?.date ?? "",
+              windowCount: pairs.length,
+              windowLabel: `统计窗口 近 1 年日变动（共 ${pairs.length} 对）`,
+            });
+          }
+        }
+      }
+      // GDX / gold ratio: miner leverage gauge.
+      {
+        const gdxPts = all.get("gdx");
+        if (goldPts && gdxPts) {
+          const gMap = new Map(goldPts.map((p) => [p.date, p.value]));
+          const dts: string[] = []; const vals: number[] = [];
+          for (const p of gdxPts) {
+            const gv = gMap.get(p.date);
+            if (gv !== undefined && gv > 0) { dts.push(p.date); vals.push(Math.round((p.value / gv) * 10000) / 100); }
+          }
+          if (vals.length >= 60) {
+            const ind = makeIndicator({ windowDays,
+              key: "gdxGoldRatio", name: "金矿股/金价比（GDX ÷ 黄金 ×100）", method: "goldratio",
+              unit: "", decimals: 2, dates: dts, values: vals,
+              state: "矿股相对金价的位置看百分位：低位 = 矿股被嫌弃（杠杆没被定价），高位 = 矿股被抢（情绪过热）",
+              note: "金矿股 ETF（GDX）价格除以金价。矿股利润对金价有经营杠杆：金价涨 10%，矿企利润常涨得更多，所以牛市里这个比值应往上走。比值处在历史低位而金价不弱，说明市场不信金价能维持；比值冲到历史高位，则是矿股情绪过热的标志。",
+              withChart: true,
+            });
+            if (ind) derived.push(ind);
+          }
+        }
+      }
+
+      // Hero strip: CN 10Y + SPX + CSI300 + HSTECH + Gold + VIX
       const hero: z.infer<typeof dashboardResponse>["hero"] = [];
       const cn10Stats = cn10 ? histStats(cn10.map((p) => p.date), cn10.map((p) => p.value), undefined, true) : null;
       if (cn10 && cn10.length > 0) {
@@ -9849,6 +11113,7 @@ export const Actions = {
         { key: "csi300", name: "沪深300（510300）" },
         { key: "hstech3033", name: "恒生科技（3033）" },
         { key: "gold", name: "黄金" },
+        { key: "vix", name: "VIX 恐慌指数" },
       ];
       for (const h of heroKeys) {
         const inst = byKey.get(h.key);
@@ -9869,12 +11134,13 @@ export const Actions = {
         });
       }
 
-      // ---- FRED (Wall-Street layer) indicator cards ----
+      // ---- 美联储经济数据库 (Wall-Street layer) indicator cards ----
       // Which source supplied the stored corporate-profits series
-      // (BEA direct vs FRED mirror), recorded by stageWallst on every
+      // (BEA direct vs 美联储经济数据库 mirror), recorded by stageWallst on every
       // run — the corpProfits card below labels the actual source.
       const cpSource = await readCpSource(ctx);
       const fred: Indicator[] = [];
+      const wallstStatus: DashboardPayload["wallstStatus"] = [];
       const fredCard = (
         key: string,
         name: string,
@@ -9885,15 +11151,28 @@ export const Actions = {
         stateFn: (v: number) => string,
         note: string,
         invert = false,
+        degradedOk = false,
       ) => {
         const pts = all.get(seriesKey);
-        if (!pts || pts.length < 20) return;
-        // Never present a dead series as current: if the newest stored
-        // point is over a year old, the source has frozen (this is what
-        // the Chicago Fed's static NFCI file did) — the card disappears
-        // and the page's gap note names it instead.
-        const tail = pts[pts.length - 1];
-        if (!tail || Date.now() - new Date(`${tail.date}T00:00:00Z`).getTime() > 370 * 86400000) return;
+        // Explicit state for every expected card (v2.8): a missing or
+        // frozen series is named in wallstStatus instead of silently
+        // vanishing. degradedOk cards (gold's real rate) still render
+        // with a prominent stale/short-sample label.
+        if (!pts || pts.length === 0) {
+          wallstStatus.push({ key, name, status: "missing", note: "数据尚未取得，等下一次刷新拉到后自动补上", date: "", points: 0 });
+          return;
+        }
+        const tail = pts[pts.length - 1]!;
+        const stale = Date.now() - new Date(`${tail.date}T00:00:00Z`).getTime() > 370 * 86400000;
+        const short = pts.length < 20;
+        if ((stale || short) && !degradedOk) {
+          wallstStatus.push({
+            key, name, status: stale ? "stale" : "degraded",
+            note: stale ? `数据停在 ${tail.date}，超过一年未更新，已隐藏以免误读为当前值` : `样本只有 ${pts.length} 个点，不足以算历史百分位`,
+            date: tail.date, points: pts.length,
+          });
+          return;
+        }
         const ind = makeIndicator({ windowDays,
           key,
           name,
@@ -9907,56 +11186,73 @@ export const Actions = {
           withChart: true,
           invert,
         });
-        if (ind) fred.push(ind);
+        if (ind) {
+          if (stale || short) {
+            ind.dataNote = [ind.dataNote, stale
+              ? `降级展示：数据停在 ${tail.date}（超过一年未更新），不是当前值，仅作最后已知参考`
+              : `降级展示：样本只有 ${pts.length} 个点，暂无可靠历史百分位`].filter(Boolean).join("；");
+          }
+          fred.push(ind);
+          wallstStatus.push({ key, name, status: stale ? "stale" : short ? "degraded" : "ok", note: stale || short ? ind.dataNote : "", date: tail.date, points: pts.length });
+        }
       };
       fredCard("realRate", "美国 10 年实际利率（TIPS）", "realrate", "fredreal10", "%", 2,
         (v) => (v >= 2 ? "实际利率高位（对黄金和成长股都是逆风）" : v >= 1 ? "实际利率偏高" : v >= 0 ? "实际利率温和" : "实际利率为负（钱存着贬值）"),
-        "名义利率减通胀预期，代表“扣掉物价后真正赚到的利息”。它是黄金最重要的对手：实际利率上行，持有不生息的黄金机会成本变高，金价通常承压。数据来自美国财政部官网每日实际收益率曲线（10 年期 TIPS 面值实际收益率，即 FRED 的 DFII10 的原始发布源）。", true);
+        "名义利率减通胀预期，代表“扣掉物价后真正赚到的利息”。它是黄金最重要的对手：实际利率上行，持有不生息的黄金机会成本变高，金价通常承压。数据来自美国财政部官网每日实际收益率曲线（10 年期 TIPS 面值实际收益率，与美联储经济数据库转引的同一条序列）。", true, true);
       fredCard("breakeven", "美国 10 年通胀预期（盈亏平衡）", "breakeven", "fredbe10", "%", 2,
         (v) => (v >= 2.6 ? "通胀预期偏高（美联储会保持鹰派）" : v >= 2.2 ? "通胀预期略高于目标" : v >= 1.8 ? "通胀预期锚定在目标附近" : "通胀预期偏低（市场在担心需求）"),
-        "用国债和通胀保值国债（TIPS）的收益率差算出的“市场认为未来 10 年平均通胀”。美联储盯着它看：预期脱锚（冲过 2.6%）是加息的理由，掉头向下则是降息的铺垫。本台按同口径用美国财政部官网每日名义收益率减实际收益率算出（即 FRED 的 T10YIE 的原始数据）。");
+        "用国债和通胀保值国债（TIPS）的收益率差算出的“市场认为未来 10 年平均通胀”。美联储盯着它看：预期脱锚（冲过 2.6%）是加息的理由，掉头向下则是降息的铺垫。本台按同口径用美国财政部官网每日名义收益率减实际收益率算出（与美联储经济数据库转引的同一口径）。");
+      fredCard("realRate5", "美国 5 年实际利率（TIPS）", "realrate", "fredreal5", "%", 2,
+        (v) => (v >= 2 ? "5 年实际利率高位" : v >= 1 ? "5 年实际利率偏高" : v >= 0 ? "5 年实际利率温和" : "5 年实际利率为负"),
+        "5 年期通胀保值国债（TIPS）的实际收益率，和 10 年实际利率一起看实际利率曲线的形状：5 年高于 10 年说明市场认为高实际利率是短期的、后面会降下来。数据来自美国财政部官网每日实际收益率曲线 5 年期。", true, true);
+      fredCard("breakeven5", "美国 5 年通胀预期（盈亏平衡）", "breakeven", "fredbe5spot", "%", 2,
+        (v) => (v >= 2.6 ? "5 年通胀预期偏高" : v >= 2.2 ? "5 年通胀预期略高于目标" : v >= 1.8 ? "5 年通胀预期锚定在目标附近" : "5 年通胀预期偏低"),
+        "5 年名义国债收益率减 5 年实际收益率 = 市场认为未来 5 年平均通胀。和 10 年盈亏平衡、5y5y 远期三张卡连起来读，就是市场给通胀画的时间表。数据来自美国财政部官网每日名义与实际收益率曲线。");
       fredCard("hySpread", "美国高收益债利差（HY OAS）", "creditoas", "fredhy", "%", 2,
         (v) => (v >= 8 ? "危机级利差（信用市场在恐慌）" : v >= 5 ? "利差偏宽（市场在担心违约）" : v >= 3.2 ? "利差正常区间" : "利差极窄（市场亢奋，风险补偿很薄）"),
-        "垃圾债比国债多给的利息，是华尔街最灵敏的“风险胃口计”：股市还没跌，信用利差往往先走阔。历史上利差冲过 8% 都对应大危机，缩到 3% 以下则说明市场在抢风险、补偿很薄。FRED 序列 BAMLH0A0HYM2（ICE 美银指数）。样本说明：FRED 对这条 ICE 指数只分发近约 3 年的历史（自 2023-11-21 起，约 786 个交易日——已用分页 offset 复核，窗口外无更多数据），本卡的百分位、中位数与区间都按这段实际样本计算，不按 5 年口径。", true);
+        "垃圾债比国债多给的利息，是华尔街最灵敏的“风险胃口计”：股市还没跌，信用利差往往先走阔。历史上利差冲过 8% 都对应大危机，缩到 3% 以下则说明市场在抢风险、补偿很薄。数据经美联储经济数据库分发（ICE 美银指数）。样本说明：该渠道对这条指数只提供近约 3 年的历史（自 2023-11-21 起，约 786 个交易日），本卡的百分位、中位数与区间都按这段实际样本计算，不按 5 年口径。", true);
       fredCard("igSpread", "美国投资级债利差（IG OAS）", "creditoas", "fredig", "%", 2,
         (v) => (v >= 2 ? "IG 利差明显走阔（避险在升级）" : v >= 1.2 ? "IG 利差温和走阔" : "IG 利差平稳（大公司融资环境友好）"),
-        "大公司债比国债多给的利息。IG 利差平时很稳，一旦它都开始快速走阔，说明恐慌从垃圾债蔓延到了优质公司，是系统性压力的信号。FRED 序列 BAMLC0A0CM。样本说明：与 HY 同口径——FRED 对这条 ICE 指数只分发近约 3 年的历史（自 2023-11-21 起，约 785 个交易日），本卡的百分位、中位数与区间都按这段实际样本计算，不按 5 年口径。", true);
+        "大公司债比国债多给的利息。IG 利差平时很稳，一旦它都开始快速走阔，说明恐慌从垃圾债蔓延到了优质公司，是系统性压力的信号。数据经美联储经济数据库分发。样本说明：与高收益债利差同口径——该渠道对这条指数只提供近约 3 年的历史（自 2023-11-21 起，约 785 个交易日），本卡的百分位、中位数与区间都按这段实际样本计算，不按 5 年口径。", true);
       fredCard("termPremium", "美国 10 年期限溢价", "termpremium", "fredtp10", "%", 2,
         (v) => (v >= 1.5 ? "期限溢价高（长债在为财政和供给要价）" : v >= 0.5 ? "期限溢价正常化中" : v >= 0 ? "期限溢价偏低" : "期限溢价为负（长债被抢，长端收益率被压低）"),
-        "买 10 年长债而不是滚动买短债，市场要求多给的补偿。它为负的年代（2016–2023 多数时间）是“长债被全球央行和养老金抢爆”的结果；转正并走高，往往对应财政供给压力和长端收益率易上难下。数据来自纽约联储官网直接发布的 ACM 模型估计（Adrian–Crump–Moench，即 FRED 的 THREEFYTP10 的原始来源）。百分位与全站各卡一致：按页面所选统计窗口计算（默认近 2 年），与图表同窗口。", true);
+        "买 10 年长债而不是滚动买短债，市场要求多给的补偿。它为负的年代（2016–2023 多数时间）是“长债被全球央行和养老金抢爆”的结果；转正并走高，往往对应财政供给压力和长端收益率易上难下。数据来自纽约联储官网直接发布的 ACM 模型估计（Adrian–Crump–Moench，与美联储经济数据库转引的同一条序列）。百分位按卡片标注的真实统计窗口计算，与图表同窗口。", true);
       fredCard("fedFunds", "联邦基金有效利率（EFFR）", "realrate", "freddff", "%", 2,
         (v) => `当前政策利率水平 ${v.toFixed(2)}%`,
-        "美联储政策利率的实际成交水平。看它和 2 年美债收益率的差，就知道市场在定价“接下来是降息还是加息”：2 年期低于它 = 市场押注降息。点阵图每季度才更新一次，没有程序化序列，本台用这条实际利率 + 2 年收益率跟踪路径变化。数据来自纽约联储官网每日发布的 EFFR（即 FRED 的 DFF 的原始发布源）。");
+        "美联储政策利率的实际成交水平。看它和 2 年美债收益率的差，就知道市场在定价“接下来是降息还是加息”：2 年期低于它 = 市场押注降息。点阵图每季度才更新一次，没有程序化序列，本台用这条实际利率 + 2 年收益率跟踪路径变化。数据来自纽约联储官网每日发布的 EFFR（与美联储经济数据库转引的同一条序列）。");
       fredCard("nfci", "芝加哥联储金融条件指数", "creditoas", "frednfci", "", 2,
         (v) => (v > 0.3 ? "金融条件偏紧" : v > -0.2 ? "金融条件中性" : "金融条件宽松（对风险资产友好）"),
         "把利率、利差、杠杆等上百个指标压成一个数：正数 = 钱紧，负数 = 钱松。它是“体感版”的货币政策——有时美联储没降息，但市场自己把条件放松了（比如股市大涨）。芝加哥联储发布的 NFCI（周频）；取数通道为芝加哥联储官方数据接口 api.data.chicagofed.org（旧官网静态文件已停更在 2016 年，不再使用）。本台只接受足够新的数据。");
       fredCard("sentiment", "密歇根大学消费者信心", "sentiment", "fredsent", "点", 1,
         (v) => (v >= 90 ? "消费者信心强劲" : v >= 70 ? "消费者信心中性" : v >= 55 ? "消费者信心偏弱" : "消费者信心低迷（历史上常对应股市大底附近）"),
-        "每月问卷问老百姓对经济的感受。信心极低时往往物极必反（2009、2022 年低点都在股市底部附近），但它更多是同步指标而非领先指标。数据来自密歇根大学消费者调查（Surveys of Consumers）官网发布的 ICS 指数表（月频，即 FRED 的 UMCSENT 的原始来源）。");
+        "每月问卷问老百姓对经济的感受。信心极低时往往物极必反（2009、2022 年低点都在股市底部附近），但它更多是同步指标而非领先指标。数据来自密歇根大学消费者调查官网发布的消费者信心指数表（月频）。");
       fredCard("corpProfits", "美国企业利润（税后，季频）", "earnings", "fredcp", "十亿美元", 0,
         (v) => `最新一季企业利润 ${Math.round(v).toLocaleString("zh-CN")} 十亿美元`,
-        `全美企业税后利润总额（BEA 国民账户）。股市长期涨跌最终要靠它兑现：利润创新高时，高估值有支撑；利润连续两个季度下滑，是盈利衰退的信号。回购规模没有免费的程序化序列，本台用利润 + 金融条件间接跟踪。${cpSource === "bea" ? "数据来源：BEA NIPA Table 1.12（直连）（季频）。" : "数据来源：FRED CP（BEA 镜像）（季频）。"}`);
+        `全美企业税后利润总额（BEA 国民账户）。股市长期涨跌最终要靠它兑现：利润创新高时，高估值有支撑；利润连续两个季度下滑，是盈利衰退的信号。回购规模没有免费的程序化序列，本台用利润 + 金融条件间接跟踪。${cpSource === "bea" ? "数据来源：BEA NIPA Table 1.12（直连）（季频）。" : "数据来源：美联储经济数据库 CP（BEA 镜像）（季频）。"}`);
       fredCard("be5y5y", "美国 5y5y 远期通胀预期", "breakeven", "fredbe5", "%", 2,
         (v) => (v >= 2.6 ? "长期通胀预期偏高（脱锚风险）" : v >= 2.2 ? "长期通胀预期略高于目标" : v >= 1.8 ? "长期通胀预期锚定良好" : "长期通胀预期偏低"),
-        "市场认为“5 年之后的那 5 年”平均通胀是多少：用美国财政部官网 5 年、10 年名义收益率减去同期限实际（TIPS）收益率，得到两段盈亏平衡通胀，再由这两段推算出远期（与 FRED 的 T5YIFR 同思路，输入全部是财政部官方曲线）。美联储最在意它：短期通胀预期会被油价带着跑，5y5y 动了才叫预期脱锚。它稳在 2% 附近，美联储就有耐心；它持续上行，长端收益率很难下来。");
+        "市场认为“5 年之后的那 5 年”平均通胀是多少：用美国财政部官网 5 年、10 年名义收益率减去同期限实际（TIPS）收益率，得到两段盈亏平衡通胀，再由这两段推算出远期（与美联储经济数据库的同名指标同思路，输入全部是财政部官方曲线）。美联储最在意它：短期通胀预期会被油价带着跑，5y5y 动了才叫预期脱锚。它稳在 2% 附近，美联储就有耐心；它持续上行，长端收益率很难下来。");
       fredCard("broadUsd", "美元广义指数（贸易加权）", "realrate", "fredusd", "", 2,
         (v) => (v >= 125 ? "美元处在强势区（新兴市场和大宗商品承压）" : v >= 110 ? "美元偏强" : v >= 95 ? "美元中性区间" : "美元偏弱（对风险资产友好）"),
-        "美联储自己编制的美元指数，按美国和主要贸易伙伴的贸易量加权，比只看欧元日元的 DXY 更全面。美元是全球流动性的总阀门：它走强，新兴市场和美股跨国公司的海外利润都难受；它掉头向下，往往是全球风险偏好回升的同步信号。FRED 序列 DTWEXBGS。");
+        "美联储自己编制的美元指数，按美国和主要贸易伙伴的贸易量加权，比只看欧元日元的 DXY 更全面。美元是全球流动性的总阀门：它走强，新兴市场和美股跨国公司的海外利润都难受；它掉头向下，往往是全球风险偏好回升的同步信号。数据经美联储经济数据库分发。");
 
       // ---- Macro data series (monthly; rendered on the 宏观 page) ----
       // CPI YoY and core PCE YoY are computed here from the stored
       // monthly index levels (BLS CPI-U NSA index / BEA core PCE price
-      // index via FRED); the unemployment rate is published as a rate
+      // index via 美联储经济数据库); the unemployment rate is published as a rate
       // and used directly. Percentiles come from makeIndicator over the
       // displayed (YoY) series itself, same window rule as every card.
       const macroFred: Indicator[] = [];
+      const macroStatus: DashboardPayload["macroStatus"] = [];
       const yoySeries = (pts: Pt[]): { dates: string[]; values: number[] } => {
-        const byDate = new Map(pts.map((p) => [p.date, p.value]));
+        // Match by year-month, not exact day: sources differ on the
+        // day-of-month stamp for monthly prints.
+        const byDate = new Map(pts.map((p) => [p.date.slice(0, 7), p.value]));
         const dates: string[] = [];
         const values: number[] = [];
         for (const p of pts) {
-          const [y = "", m = "", d = ""] = p.date.split("-");
-          const prev = byDate.get(`${Number(y) - 1}-${m}-${d}`);
+          const [y = "", m = ""] = p.date.split("-");
+          const prev = byDate.get(`${Number(y) - 1}-${m}`);
           if (prev !== undefined && prev > 0) {
             dates.push(p.date);
             values.push(Math.round((p.value / prev - 1) * 10000) / 100);
@@ -9971,35 +11267,52 @@ export const Actions = {
         yoy: boolean,
         stateFn: (values: number[]) => string,
         note: string,
+        opts?: { unit?: string; decimals?: number; transform?: (pts: Pt[]) => { dates: string[]; values: number[] } },
       ) => {
         const pts = all.get(seriesKey);
-        if (!pts || pts.length < 24) return;
-        // Same staleness guard as fredCard: a frozen monthly feed must
-        // disappear into the page's gap note, never pose as current.
-        const tailPt = pts[pts.length - 1];
-        if (!tailPt || Date.now() - new Date(`${tailPt.date}T00:00:00Z`).getTime() > 370 * 86400000) return;
-        const s = yoy ? yoySeries(pts) : { dates: pts.map((p) => p.date), values: pts.map((p) => p.value) };
-        if (s.values.length < 20) return;
+        // Explicit state (v2.8): monthly cards render degraded with a
+        // label when short/stale, and are named in macroStatus when
+        // absent — never a silent empty slot.
+        if (!pts || pts.length === 0) {
+          macroStatus.push({ key, name, status: "missing", note: "月频数据尚未取得，等下一次刷新拉到后自动补上；不拿其他指标冒充", date: "", points: 0 });
+          return;
+        }
+        const tailPt = pts[pts.length - 1]!;
+        const stale = Date.now() - new Date(`${tailPt.date}T00:00:00Z`).getTime() > 370 * 86400000;
+        const s = opts?.transform ? opts.transform(pts) : yoy ? yoySeries(pts) : { dates: pts.map((p) => p.date), values: pts.map((p) => p.value) };
+        if (s.values.length === 0) {
+          macroStatus.push({ key, name, status: "degraded", note: `已有 ${pts.length} 个月原始数据，但还凑不出同比（需要去年同月），等数据补齐后自动显示`, date: tailPt.date, points: pts.length });
+          return;
+        }
         const ind = makeIndicator({ windowDays,
           key,
           name,
           method: "macrodata",
-          unit: "%",
-          decimals: 2,
+          unit: opts?.unit ?? "%",
+          decimals: opts?.decimals ?? 2,
           dates: s.dates,
           values: s.values,
           state: stateFn(s.values),
           note,
           withChart: true,
         });
-        if (ind) macroFred.push(ind);
+        if (ind) {
+          const short = s.values.length < 20;
+          if (stale || short) {
+            ind.dataNote = [ind.dataNote, stale
+              ? `降级展示：月频数据停在 ${tailPt.date}（超过一年未更新），不是最新月份，仅作最后已知参考`
+              : `降级展示：同比样本只有 ${s.values.length} 个月，暂无可靠历史百分位`].filter(Boolean).join("；");
+          }
+          macroFred.push(ind);
+          macroStatus.push({ key, name, status: stale ? "stale" : short ? "degraded" : "ok", note: stale || short ? ind.dataNote : "", date: tailPt.date, points: pts.length });
+        }
       };
       macroCard("cpiYoY", "美国 CPI 同比", "fredcpi", true,
         (vs) => {
           const v = vs[vs.length - 1] ?? 0;
           return v >= 4 ? "通胀高烧未退（美联储很难降息）" : v >= 3 ? "通胀仍高于目标（降息空间有限）" : v >= 2 ? "通胀接近 2% 目标" : v >= 1 ? "通胀低于目标" : "通胀极低（要警惕需求不足）";
         },
-        "美国劳工统计局（BLS）每月公布的居民消费价格指数（CPI-U，未季调），同比 = 和去年同月比涨了多少——新闻里说的“美国通胀”默认就是它。它决定美联储的脸色：同比在 3% 上方，降息很难；回到 2% 附近，降息才有空间。数据来自 BLS 官方 API（序列 CUUR0000SA0），FRED 的 CPIAUCNS 是同一条序列的转引，两边谁先拉到用谁。月频数据、发布滞后约半个月，卡片日期是数据所属月份。");
+        "美国劳工统计局（BLS）每月公布的居民消费价格指数（CPI-U，未季调），同比 = 和去年同月比涨了多少——新闻里说的“美国通胀”默认就是它。它决定美联储的脸色：同比在 3% 上方，降息很难；回到 2% 附近，降息才有空间。数据来自美国劳工统计局官网，美联储经济数据库转引的是同一条序列，两边谁先拉到用谁。月频数据、发布滞后约半个月，卡片日期是数据所属月份。");
       macroCard("unrate", "美国失业率", "fredunrate", false,
         (vs) => {
           const v = vs[vs.length - 1] ?? 0;
@@ -10015,17 +11328,45 @@ export const Actions = {
           if (v >= 3.8) return "失业率低位（就业市场偏紧）";
           return "失业率处在极低水平（劳动力市场很紧）";
         },
-        "美国劳工统计局每月就业报告里的失业率（季调）：想工作、正在找工作的人占劳动力的比例。它是滞后指标——经济已经转弱它才明显往上走，所以看趋势比看单月值重要。经验法则（萨姆规则）：失业率 3 个月均值较过去一年的低点回升 0.5 个百分点以上，历史上衰退基本都已经开始了——卡片状态就是按这条规则算的。数据来自 BLS 官方 API（序列 LNS14000000），FRED 的 UNRATE 同源。月频数据，卡片日期是数据所属月份。");
+        "美国劳工统计局每月就业报告里的失业率（季调）：想工作、正在找工作的人占劳动力的比例。它是滞后指标——经济已经转弱它才明显往上走，所以看趋势比看单月值重要。经验法则（萨姆规则）：失业率 3 个月均值较过去一年的低点回升 0.5 个百分点以上，历史上衰退基本都已经开始了——卡片状态就是按这条规则算的。数据来自美国劳工统计局官网，与美联储经济数据库转引的失业率同源。月频数据，卡片日期是数据所属月份。");
       macroCard("corePceYoY", "美国核心 PCE 同比", "fredpce", true,
         (vs) => {
           const v = vs[vs.length - 1] ?? 0;
           return v >= 3.5 ? "核心通胀黏性很强（离 2% 目标还远）" : v >= 2.5 ? "核心通胀仍高于目标（回落但没到位）" : v >= 1.8 ? "核心通胀接近 2% 目标" : "核心通胀低于目标（需求偏冷）";
         },
-        "美联储真正盯的通胀指标：个人消费支出价格指数（PCE）里去掉食品和能源的“核心”部分，美国经济分析局（BEA）每月发布，美联储的 2% 目标就是对它定的。CPI 波动大、房租权重高，PCE 的权重会随消费结构调整，所以定政策看 PCE、看市场情绪先看 CPI。同比由核心 PCE 价格指数按月计算（FRED 序列 PCEPILFE）；BEA 官方 API 需要注册密钥、没有免密钥的程序化渠道，这条只能走 FRED——拉不到时它会明确缺位（见本页下方标注），本台不拿 CPI 冒充它。");
+        "美联储真正盯的通胀指标：个人消费支出价格指数（PCE）里去掉食品和能源的“核心”部分，美国经济分析局（BEA）每月发布，美联储的 2% 目标就是对它定的。CPI 波动大、房租权重高，PCE 的权重会随消费结构调整，所以定政策看 PCE、看市场情绪先看 CPI。同比由核心 PCE 价格指数按月计算（经美联储经济数据库分发）；拉不到时它会明确标注缺位，本台不拿 CPI 冒充它。");
+      macroCard("coreCpiYoY", "美国核心 CPI 同比", "fredcorecpi", true,
+        (vs) => {
+          const v = vs[vs.length - 1] ?? 0;
+          return v >= 4 ? "核心通胀高烧未退" : v >= 3 ? "核心通胀仍高于目标" : v >= 2 ? "核心通胀接近 2% 目标" : "核心通胀低于目标";
+        },
+        "去掉食品和能源后的 CPI 同比（美国劳工统计局季调指数 CUSR0000SA0L1E）。食品能源价格月月跳，核心 CPI 看的是通胀的“底盘”：它黏在 3% 上方，美联储就不敢轻易降息；它和核心 PCE 的差主要来自房租权重。月频，卡片日期是数据所属月份。");
+      macroCard("payrollChg", "美国非农就业月增", "fredpayems", false,
+        (vs) => {
+          const v = vs[vs.length - 1] ?? 0;
+          const ma3 = vs.length >= 3 ? ((vs[vs.length - 1] ?? 0) + (vs[vs.length - 2] ?? 0) + (vs[vs.length - 3] ?? 0)) / 3 : v;
+          return v < 0 ? `当月就业减少（近 3 月均值 ${ma3.toFixed(1)} 万人）` : ma3 >= 20 ? `就业增长强劲（近 3 月均值 ${ma3.toFixed(1)} 万人）` : ma3 >= 10 ? `就业温和增长（近 3 月均值 ${ma3.toFixed(1)} 万人）` : `就业增长乏力（近 3 月均值 ${ma3.toFixed(1)} 万人）`;
+        },
+        "非农就业人数当月比上月多（少）了多少万人——每月就业报告的头条数字（美国劳工统计局 CES0000000001，季调存量做差分）。单月噪声大、还会修订，看近 3 月均值更稳：均值跌到 10 万以下通常意味着劳动力市场在明显降温，转负就是衰退信号。月频，卡片日期是数据所属月份。",
+        { unit: "万人", decimals: 1, transform: (pts) => {
+          const dates: string[] = []; const values: number[] = [];
+          for (let i = 1; i < pts.length; i++) {
+            const a = pts[i - 1]; const b = pts[i];
+            if (a && b) { dates.push(b.date); values.push(Math.round((b.value - a.value) / 10 * 10) / 10); }
+          }
+          return { dates, values };
+        } });
+      macroCard("joblessClaims", "美国初请失业金（周）", "fredicsa", false,
+        (vs) => {
+          const v = vs[vs.length - 1] ?? 0;
+          return v >= 30 ? "初请明显冲高（裁员在加速）" : v >= 25 ? "初请偏高" : v >= 20 ? "初请处在常态区间" : "初请低位（裁员很少）";
+        },
+        "每周第一次申请失业救济的人数（季调，经美联储经济数据库分发 ICSA），是劳动力市场最高频的温度计：月度非农还没出来，它先动。单周受节假日扰动大，看四周均值和趋势；持续冲过 30 万人，历史上都对应就业市场出问题。周频，卡片日期是该周的周六。",
+        { unit: "万人", decimals: 1, transform: (pts) => ({ dates: pts.map((p) => p.date), values: pts.map((p) => Math.round(p.value / 1000) / 10) }) });
 
       // HY risk-appetite market proxy: HYG / IEF price ratio. The official
       // ICE BofA OAS is a proprietary index whose only free distribution is
-      // FRED (unreachable from this egress); the high-yield ETF's price
+      // 美联储经济数据库 (unreachable from this egress); the high-yield ETF's price
       // relative to the Treasury ETF is the standard tradable stand-in —
       // it falls when credit is sold off (spreads widening). The card is
       // labelled as a market proxy, never as the official spread.
@@ -10056,7 +11397,7 @@ export const Actions = {
               dates: dts,
               values: vals,
               state: pct >= 80 ? "比值处在历史高位：信用债被抢着买、风险胃口旺盛（对应利差很窄的状态）" : pct >= 55 ? "比值偏高：信用环境友好" : pct >= 30 ? "比值中性：信用市场没有明显压力" : pct >= 12 ? "比值偏低：信用债在被抛售，利差的方向在走阔" : "比值处在历史低位：信用压力大（对应利差危机级走阔的状态）",
-              note: "先说清口径：这不是官方利差。官方 HY 利差（ICE 美银 OAS 指数）是私有指数，免费渠道只有美联储 FRED 分发，本机出口暂不可达。这张卡是市场数据代理——HYG（高收益债 ETF）除以 IEF（7-10 年国债 ETF）的价格比 ×100：信用债被抛售时 HYG 跌得比国债 ETF 多，比值下行；历史上它与 OAS 利差反向同步，比值百分位越低、信用压力越大。FRED 恢复后官方利差卡会自动补上，两张卡会并存对照。",
+              note: "先说清口径：这不是官方利差。官方 HY 利差（ICE 美银 OAS 指数）是私有指数，免费渠道只有美联储 美联储经济数据库 分发，本机出口暂不可达。这张卡是市场数据代理——HYG（高收益债 ETF）除以 IEF（7-10 年国债 ETF）的价格比 ×100：信用债被抛售时 HYG 跌得比国债 ETF 多，比值下行；历史上它与 OAS 利差反向同步，比值百分位越低、信用压力越大。美联储经济数据库 恢复后官方利差卡会自动补上，两张卡会并存对照。",
               withChart: true,
             });
             if (ind) {
@@ -10093,12 +11434,77 @@ export const Actions = {
               decimals: 2,
               dates: dts,
               values: vals,
-              state: now > 0 ? "倒挂（backwardation）：近端恐慌贵过远端，是压力事件的标志" : "正向结构（contango）：远端更贵，平静期的常态",
+              state: now > 0 ? "倒挂：近端恐慌贵过远端，是压力事件的标志" : "正向结构：远端更贵，平静期的常态",
               note: "正常时候市场为“远期的不确定性”付更多钱（VIX3M > VIX，差为负）。一旦现货 VIX 冲过 3 个月（差转正），说明恐慌集中在眼前——历史上每次大跌都伴随这个倒挂，它比 VIX 绝对值更早恢复正常，是判断恐慌是否退潮的好用指标。",
               withChart: true,
             });
             if (ind) derived.push(ind);
           }
+        }
+      }
+
+      // EFFR − 2Y: policy-path pricing (2Y below EFFR = cuts priced).
+      {
+        const effrPts = all.get("freddff");
+        const us2Pts = all.get("us2y");
+        if (effrPts && us2Pts && effrPts.length >= 60 && us2Pts.length >= 60) {
+          const m2 = new Map(us2Pts.map((p) => [p.date, p.value]));
+          const dts: string[] = []; const vals: number[] = [];
+          for (const p of effrPts) {
+            const v2 = m2.get(p.date);
+            if (v2 !== undefined) { dts.push(p.date); vals.push(Math.round((p.value - v2) * 100) / 100); }
+          }
+          if (vals.length >= 60) {
+            const now = vals[vals.length - 1] ?? 0;
+            const ind = makeIndicator({ windowDays,
+              key: "effr2ySpread", name: "政策路径定价（EFFR − 2 年美债）", method: "realrate",
+              unit: "%", decimals: 2, dates: dts, values: vals,
+              state: now > 0.5 ? "2 年期明显低于政策利率：市场在定价降息" : now > 0 ? "2 年期略低于政策利率：降息预期温和" : now > -0.5 ? "2 年期与政策利率接近：路径预期中性" : "2 年期高于政策利率：市场在定价加息或长期高利率",
+              note: "联邦基金有效利率减 2 年期美债收益率。2 年期是“未来两年政策利率的平均预期”：它低于当前政策利率，说明债券市场认为美联储接下来要降息，差得越多、降息定价越满；它反过来高于政策利率，则是在定价加息或高利率维持更久。EFFR 来自纽约联储官网，2 年期来自东方财富美债收益率表。",
+              withChart: true,
+            });
+            if (ind) derived.push(ind);
+          }
+        }
+      }
+      // VIX9D − VIX: the very front of the vol term structure.
+      {
+        const v9Pts = all.get("vix9d");
+        const vixPts2 = all.get("vix");
+        if (v9Pts && vixPts2 && v9Pts.length >= 60 && vixPts2.length >= 60) {
+          const mv = new Map(vixPts2.map((p) => [p.date, p.value]));
+          const dts: string[] = []; const vals: number[] = [];
+          for (const p of v9Pts) {
+            const vv = mv.get(p.date);
+            if (vv !== undefined) { dts.push(p.date); vals.push(Math.round((p.value - vv) * 100) / 100); }
+          }
+          if (vals.length >= 60) {
+            const now = vals[vals.length - 1] ?? 0;
+            const ind = makeIndicator({ windowDays,
+              key: "vix9dTerm", name: "VIX 期限结构短端（9 天 − 现货）", method: "vixterm",
+              unit: "点", decimals: 2, dates: dts, values: vals,
+              state: now > 0 ? "短端倒挂：未来 9 天的恐慌贵过现货，事件风险就在眼前" : "短端正向：近端没有特别的事件恐慌",
+              note: "9 天波动率（VIX9D）减现货 VIX。VIX9D 只覆盖未来 9 天，重大数据、议息会议、财报周之前它会先冲起来；它高于现货 VIX，说明恐慌集中在眼前这几天，事件落地后通常快速回落。和 VIX−VIX3M 那张卡连起来，就是整条波动率期限结构。",
+              withChart: true,
+            });
+            if (ind) derived.push(ind);
+          }
+        }
+      }
+      // CBOE total put/call as its own card (stored daily, was bottomTop-only).
+      {
+        const pcrPts = all.get("cboe_total_pcr");
+        if (pcrPts && pcrPts.length >= 20) {
+          const now = pcrPts[pcrPts.length - 1]?.value ?? 0;
+          const ind = makeIndicator({ windowDays,
+            key: "putCall", name: "CBOE 看跌/看涨期权比（总）", method: "creditoas",
+            unit: "", decimals: 2,
+            dates: pcrPts.map((p) => p.date), values: pcrPts.map((p) => p.value),
+            state: now >= 1.1 ? "看跌期权拥挤（对冲需求旺，逆向偏多信号）" : now >= 0.9 ? "看跌/看涨大致均衡" : now >= 0.7 ? "看涨期权占优（情绪偏乐观）" : "看涨极端拥挤（情绪过热）",
+            note: "全市场看跌期权成交量除以看涨期权成交量（CBOE 每日公布）。比值冲高说明大家在买保险——历史上极端高位常出现在恐慌尾声；比值极低说明没人对冲、都在追涨。每日一个点逐日积累，无历史回补，百分位样本数见卡片统计。",
+            withChart: true,
+          });
+          if (ind) fred.push(ind);
         }
       }
 
@@ -10130,6 +11536,23 @@ export const Actions = {
               values: vals,
               state: now >= 20000 ? "成交火热（情绪高涨）" : now >= 10000 ? "成交活跃" : now >= 6000 ? "成交平淡" : "成交地量（情绪冰点）",
               note: "全场一天买卖的总金额，是 A 股人气最直观的刻度。历史上地量（几千亿）常出现在底部区域，天量（3 万亿+）常出现在阶段高点附近——但趋势中段的天量只是人气旺，要结合价格百分位一起看。",
+              withChart: true,
+            });
+            if (ind) cnMoney.push(ind);
+          }
+        }
+        // Turnover legs （沪 / 深 separately; stored, were sum-only).
+        for (const leg of [
+          { key: "turnoverSh", name: "沪市成交额", pts: sseAmt, note: "上海证券交易所单日成交总额。沪市以大盘蓝筹和金融股为主，它的量能更能反映机构与权重股的活跃度；和深市成交额对照，能看出钱在往大盘还是中小盘倾斜。" },
+          { key: "turnoverSz", name: "深市成交额", pts: szAmt, note: "深圳证券交易所单日成交总额（含创业板）。深市中小盘和成长股占比高，它的量能对题材与风险偏好更敏感；深市量能占比冲高，常是中小盘行情火热的同步信号。" },
+        ]) {
+          if (leg.pts && leg.pts.length >= 60) {
+            const now = leg.pts[leg.pts.length - 1]?.value ?? 0;
+            const ind = makeIndicator({ windowDays,
+              key: leg.key, name: leg.name, method: "turnover", unit: "亿元", decimals: 0,
+              dates: leg.pts.map((p) => p.date), values: leg.pts.map((p) => p.value),
+              state: now >= 10000 ? "成交火热" : now >= 5000 ? "成交活跃" : now >= 3000 ? "成交平淡" : "成交地量",
+              note: leg.note, withChart: true,
             });
             if (ind) cnMoney.push(ind);
           }
@@ -10147,6 +11570,7 @@ export const Actions = {
             values: marginPts.map((p) => p.value),
             state: now >= 20000 ? "杠杆资金高位（拥挤，注意踩踏风险）" : now >= 15000 ? "杠杆资金中高位" : "杠杆资金中低位",
             note: "投资者借钱炒股（融资）和借股做空（融券）的总余额，绝大部分是融资。它是散户和游资风险偏好的温度计：余额快速冲高 = 杠杆在堆积（2015 年教训），趋势性回落 = 杠杆在撤退。数据来自东方财富数据中心（交易所汇总）。",
+            withChart: true,
           });
           if (ind) cnMoney.push(ind);
         }
@@ -10170,8 +11594,42 @@ export const Actions = {
                   ? `当日净卖出（近 5 个交易日合计 ${last5Text}）`
                   : "当日净买入为零",
             note: "内地资金经港股通买卖港股的每日净额（买入 − 卖出，沪+深两个通道合计）。和北向不同：北向每日净买入已于 2024 年 8 月停披，南向由港交所照常每日披露，从未停过。南向是港股最重要的边际买家之一：连续大额净买入常出现在港股低位（内地资金在捡便宜），连续净卖出则是内地资金在兑现离场——和恒生科技页对照着看最清楚。数据来自东方财富数据中心（转引港交所每日披露）。",
+            withChart: true,
           });
           if (ind) cnMoney.push(ind);
+        }
+        // Southbound legs （沪 / 深 channels separately; HK page group).
+        for (const leg of [
+          { key: "southboundSh", name: "南向资金净买入（沪市港股通）", series: "southboundSh", note: "内地资金经沪市港股通买卖港股的每日净额。沪通道的额度与标的范围与深通道相同，两条腿的差主要反映资金来源结构；看方向仍以沪+深合计为主，分腿用来确认是不是单一通道的脉冲。" },
+          { key: "southboundSz", name: "南向资金净买入（深市港股通）", series: "southboundSz", note: "内地资金经深市港股通买卖港股的每日净额。深通道资金更偏中小盘与成长风格标的；它与沪通道同向大额净买入时，南向的买盘信号更可信。" },
+        ]) {
+          const legPts = all.get(leg.series);
+          if (legPts && legPts.length >= 60) {
+            const now = legPts[legPts.length - 1]?.value ?? 0;
+            const last5 = legPts.slice(-5).reduce((s, p) => s + p.value, 0);
+            const ind = makeIndicator({ windowDays,
+              key: leg.key, name: leg.name, method: "turnover", unit: "亿港元", decimals: 1,
+              dates: legPts.map((p) => p.date), values: legPts.map((p) => p.value),
+              state: `${now > 0 ? "当日净买入" : now < 0 ? "当日净卖出" : "当日净买入为零"}（近 5 个交易日合计 ${last5 >= 0 ? "+" : ""}${last5.toFixed(1)} 亿港元）`,
+              note: leg.note + "数据来自东方财富数据中心（转引港交所每日披露，与合计卡同一报表分腿）。", withChart: true,
+            });
+            if (ind) cnMoney.push(ind);
+          }
+        }
+        // Hang Seng forward PE (Siblis annual points; stored, was unread).
+        {
+          const fwdPts = all.get("fwd_hsi_annual");
+          if (fwdPts && fwdPts.length >= 5) {
+            const ind = makeIndicator({ windowDays: 100000,
+              key: "hsiFwdPe", name: "恒生指数前瞻 PE（年度点）", method: "macrodata",
+              unit: "倍", decimals: 2,
+              dates: fwdPts.map((p) => p.date), values: fwdPts.map((p) => p.value),
+              state: "年度点口径：看它在自身年度历史中的位置，不与月度 PE 直接比",
+              note: "恒生指数前瞻市盈率的年度序列（Siblis Research）。免费渠道只有年度点、没有月度序列，所以这张卡的百分位是年度样本口径，更新也慢；它回答的是“港股大盘相对自身历史贵不贵”的粗问题，精细判断要结合恒生科技与南向资金一起看。",
+              withChart: true,
+            });
+            if (ind) cnMoney.push(ind);
+          }
         }
         // ---- 股债性价比（ETF 口径代理）: dividend yield of the two
         // tracked dividend ETFs' underlying indices (CSI official
@@ -10299,7 +11757,7 @@ export const Actions = {
 
       // ---- Seasonality: average calendar-month returns over the window ----
       const seasonality: z.infer<typeof dashboardResponse>["seasonality"] = [];
-      for (const key of ["spx", "qqq", "csi300"]) {
+      for (const key of ["spx", "qqq", "csi300", "gold"]) {
         const pts = all.get(key);
         const inst = byKey.get(key);
         if (!pts || !inst || pts.length < 400) continue;
@@ -10346,6 +11804,7 @@ export const Actions = {
           down: null,
           aboveMa50Pct: null,
           aboveMa200Pct: null,
+          top10WeightPct: null,
           farFromHigh: null,
           asOf: "",
           fullMarket: false,
@@ -10354,54 +11813,55 @@ export const Actions = {
       breadthOf("美股跟踪池（大盘+板块+红利）", ["us", "ussec", "usdiv"]);
       breadthOf("A股跟踪池（大盘+板块）", ["cn", "cnsec"]);
 
-      // ---- CSI 300 full-market breadth, from the cloud snapshot ----
-      // The A-share tracked pool above is only 17 ETFs. The cloud map's
-      // cloud_stocks snapshot already holds every CSI 300 constituent's
-      // 1-day return and MA50/MA200 distances — aggregate them here so
-      // the portfolio page carries a true full-market breadth row next
-      // to the tracked-pool one. Up/flat/down uses the cloud map's own
-      // neutral band (CLOUD_NEUTRAL = 0.2% on d1, see cloudBreadth in
-      // the client) over the same stored rows the map renders, so the
-      // counts equal the sum of the map's per-group header counts by
-      // construction. The row only appears on a near-complete snapshot
-      // (the cloud refresh itself only replaces a market at ≥250 rows);
-      // a partial snapshot must not wear a "全市场" label.
-      {
-        const cnRows = await db.select().from(schema.cloudStocks).where(eq(schema.cloudStocks.market, "cn"));
-        if (cnRows.length >= 250) {
-          const NEUTRAL = 0.2;
-          let up = 0;
-          let flat = 0;
-          let down = 0;
-          for (const r of cnRows) {
-            if (r.d1 > NEUTRAL) up++;
-            else if (r.d1 < -NEUTRAL) down++;
-            else flat++;
-          }
-          type CnRow = (typeof cnRows)[number];
-          const maPct = (pick: (r: CnRow) => number | null): number | null => {
-            const withMa = cnRows.filter((r) => pick(r) != null);
-            if (withMa.length === 0) return null;
-            return Math.round((withMa.filter((r) => (pick(r) ?? 0) > 0).length / withMa.length) * 100);
-          };
-          const aboveMa50Pct = maPct((r) => r.ma50Diff);
-          const aboveMa200Pct = maPct((r) => r.ma200Diff);
-          breadth.push({
-            label: "沪深300全市场宽度",
-            total: cnRows.length,
-            aboveMaPct: aboveMa200Pct ?? aboveMa50Pct ?? 0,
-            atHigh: cnRows.filter((r) => r.fromHigh >= -3).length,
-            atLow: null,
-            up,
-            flat,
-            down,
-            aboveMa50Pct,
-            aboveMa200Pct,
-            farFromHigh: cnRows.filter((r) => r.fromHigh <= -30).length,
-            asOf: cnRows.reduce((m, r) => (r.date > m ? r.date : m), ""),
-            fullMarket: true,
-          });
+      // ---- Full-market breadth from the cloud snapshot (CSI 300 +
+      // S&P 500). The cloud map's cloud_stocks snapshot already holds
+      // every constituent's 1-day return, MA50/MA200 distances and
+      // index weight — aggregate them here so the portfolio page
+      // carries true full-market breadth rows (plus top-10
+      // concentration) next to the tracked-pool ones. Up/flat/down
+      // uses the cloud map's own neutral band (CLOUD_NEUTRAL = 0.2%
+      // on d1) over the same stored rows the map renders. A row only
+      // appears on a near-complete snapshot; a partial snapshot must
+      // not wear a "全市场" label.
+      for (const mkt of [
+        { market: "cn", label: "沪深300全市场宽度", minRows: 250 },
+        { market: "us", label: "标普500全市场宽度", minRows: 400 },
+      ]) {
+        const rows = await db.select().from(schema.cloudStocks).where(eq(schema.cloudStocks.market, mkt.market));
+        if (rows.length < mkt.minRows) continue;
+        const NEUTRAL = 0.2;
+        let up = 0; let flat = 0; let down = 0;
+        for (const r of rows) {
+          if (r.d1 > NEUTRAL) up++;
+          else if (r.d1 < -NEUTRAL) down++;
+          else flat++;
         }
+        type Row = (typeof rows)[number];
+        const maPct = (pick: (r: Row) => number | null): number | null => {
+          const withMa = rows.filter((r) => pick(r) != null);
+          if (withMa.length === 0) return null;
+          return Math.round((withMa.filter((r) => (pick(r) ?? 0) > 0).length / withMa.length) * 100);
+        };
+        const aboveMa50Pct = maPct((r) => r.ma50Diff);
+        const aboveMa200Pct = maPct((r) => r.ma200Diff);
+        const weights = rows.map((r) => r.weightPct).filter((w) => w > 0).sort((a, b) => b - a);
+        const top10WeightPct = weights.length >= 10
+          ? Math.round(weights.slice(0, 10).reduce((a, b) => a + b, 0) * 10) / 10
+          : null;
+        breadth.push({
+          label: mkt.label,
+          total: rows.length,
+          aboveMaPct: aboveMa200Pct ?? aboveMa50Pct ?? 0,
+          atHigh: rows.filter((r) => r.fromHigh >= -3).length,
+          atLow: null,
+          up, flat, down,
+          aboveMa50Pct,
+          aboveMa200Pct,
+          top10WeightPct,
+          farFromHigh: rows.filter((r) => r.fromHigh <= -30).length,
+          asOf: rows.reduce((m, r) => (r.date > m ? r.date : m), ""),
+          fullMarket: true,
+        });
       }
 
       // ---- Portfolio: correlations + simulated allocations ----
@@ -10689,11 +12149,11 @@ export const Actions = {
           }
           const cpiEst = `${y}-${mm}-12`;
           if (cpiEst >= today && !hasNear("美国数据", "CPI", cpiEst, 4)) {
-            rule(cpiEst, "约当月 10–14 日发布（窗口估计）", "美国 CPI 消费者物价", "美国数据", "CPI", "劳工部日程页对程序抓取返回 403，按惯例给窗口，临近时以日历源更新为准", true, "High");
+            rule(cpiEst, "约当月 10–14 日发布（窗口估计）", "美国 CPI 消费者物价", "美国数据", "CPI", "劳工部日程页拒绝程序抓取，按惯例给窗口，临近时以日历源更新为准", true, "High");
           }
           const ppiEst = `${y}-${mm}-13`;
           if (ppiEst >= today && !hasNear("美国数据", "PPI", ppiEst, 4)) {
-            rule(ppiEst, "约当月 11–15 日发布（窗口估计）", "美国 PPI 生产者物价", "美国数据", "PPI", "劳工部日程页对程序抓取返回 403，按惯例给窗口（通常紧随 CPI），临近时以日历源更新为准", true);
+            rule(ppiEst, "约当月 11–15 日发布（窗口估计）", "美国 PPI 生产者物价", "美国数据", "PPI", "劳工部日程页拒绝程序抓取，按惯例给窗口（通常紧随 CPI），临近时以日历源更新为准", true);
           }
           const retailEst = `${y}-${mm}-16`;
           if (retailEst >= today && !hasNear("美国数据", "零售", retailEst, 4)) {
@@ -10854,6 +12314,7 @@ export const Actions = {
               count: vals.length,
               label: labelFor(pct),
               invert: false,
+              quality: anomalyNotes(dates, vals),
             };
             seedStats = true;
           }
@@ -10983,6 +12444,8 @@ export const Actions = {
           thresholdPct,
           episodeCount: eps.length,
           episodes: top,
+          assetLabel: assetLabelOf(inst.asset),
+          dataNote: seriesCleanNotes.get(key) ?? "",
         });
       }
 
@@ -11248,12 +12711,16 @@ export const Actions = {
             bar: { pct: us30Full.percentile, invert: true },
           }
         : null;
+      // By key, never by position: yieldsBlock.us order follows
+      // YIELD_FIELDS and a missing tenor shifts every index (the cn[2]
+      // 5Y-labelled-10Y bug class).
+      const us10Stats = yieldsBlock?.us.find((t) => t.key === "us10y")?.stats ?? null;
       equitySignal("tlt", "美债长端（TLT）", "债券",
-        [...(yieldsBlock?.us[2]?.stats ? [`对照：美国 10 年国债收益率百分位 ${yieldsBlock.us[2].stats.percentile}（${yieldsBlock.us[2].stats.label}）——美债收益率越高，长债价格越低`] : [])],
+        [...(us10Stats ? [`对照：美国 10 年国债收益率百分位 ${us10Stats.percentile}（${us10Stats.label}）——美债收益率越高，长债价格越低`] : [])],
         "TLT 久期极长：美债收益率上行 1%，价格大约跌 15% 以上——这是它的波动特征读数，价格摆动幅度远大于短久期债券。",
         tltYieldFactor,
         // 对照 line: US 10Y yield percentile, reversed lens (r6 O1).
-        [...(yieldsBlock?.us[2]?.stats ? [{ pct: yieldsBlock.us[2].stats.percentile, invert: true }] : [])]);
+        [...(us10Stats ? [{ pct: us10Stats.percentile, invert: true }] : [])]);
       equitySignal("qqq", "QQQ（纳指 100）", "美股",
         ["QQQ 的回撤史在“历史回撤”页：纳指 100 出现过多次 30%+ 级别回撤，买它先想清楚能不能拿得住"],
         "失效条件：连续两根收盘跌破年线且 3 月动量转负，暂停加仓；回撤超过 25% 仍未止跌时，只按计划分批、不主观加倍。");
@@ -11262,7 +12729,7 @@ export const Actions = {
         "失效条件：标普跌破年线且 VIX 冲上 40 后仍在放大，先停新增、等波动率回落。",
         peFactorFor("spx", "标普 500"));
       // U1 美股杠杆：FINRA 保证金负债全历史分位 + 同比（触发条件写死）。
-      // 全历史分位只在官方 xlsx 历史已落库时才算；种子（页面 13 个月）
+      // 全历史分位只在官方历史文件已保存时才算；初始数据（页面 13 个月）
       // 状态下按规格显示「数据不足，暂不评分」，绝不拿短样本冒充全历史。
       {
         const fd = all.get("finra_margin_debt");
@@ -11303,7 +12770,7 @@ export const Actions = {
         }
         if (!pushed) {
           missingSignal("usMargin", "美股杠杆（FINRA 保证金负债）", "美股",
-            `数据不足，暂不评分：FINRA 保证金负债的全历史月度序列（1997 年至今）尚未接入——官方 xlsx 本次未取到，当前只有最近 13 个月页面值（已存 ${fd?.length ?? 0} 个月），样本不足以算全历史分位。后续刷新取到 xlsx 后本条自动开始评分；不拿 13 个月短样本冒充全历史分位。`);
+            `数据不足，暂不评分：FINRA 保证金负债的全历史月度序列（1997 年至今）尚未接入——官方 官方历史文件 本次未取到，当前只有最近 13 个月页面值（已存 ${fd?.length ?? 0} 个月），样本不足以算全历史分位。后续刷新取到 官方历史文件 后本条自动开始评分；不拿 13 个月短样本冒充全历史分位。`);
         }
       }
       // FG1 情绪极端：CNN 恐惧与贪婪指数（触发条件写死）。分数 <20
@@ -11351,7 +12818,7 @@ export const Actions = {
           });
         } else {
           missingSignal("fearGreed", "情绪极端（CNN 恐惧与贪婪）", "美股",
-            "数据不足，暂不评分：CNN 恐惧与贪婪指数尚未拉取入库。点右上角「刷新数据」全量刷新会一并更新这一分块；若这一分块刷新失败，可在刷新面板里点「只重试未完全成功的块」单独重试它。拉到后本条自动开始评分；不拿旧截图或猜测代替。");
+            "数据不足，暂不评分：CNN 恐惧与贪婪指数尚未拉取保存。点右上角「刷新数据」全量刷新会一并更新这一分块；若这一分块刷新失败，可在刷新面板里点「只重试未完全成功的块」单独重试它。拉到后本条自动开始评分；不拿旧截图或猜测代替。");
         }
       }
       equitySignal("schd", "美股红利质量（SCHD）", "美股红利",
@@ -11489,7 +12956,7 @@ export const Actions = {
             missing: "",
           });
         } else {
-          // FRED-only series that feed this layer of the page; name the
+          // 美联储经济数据库-only series that feed this layer of the page; name the
           // ones that are also absent so the reason matches what the
           // 华尔街 page's gap note says (same stored data, same read).
           const fredOnlyNames: [string, string][] = [
@@ -11501,10 +12968,10 @@ export const Actions = {
             .filter(([k]) => !fred.some((f) => f.key === k))
             .map(([, n]) => n);
           missingSignal("hyCredit", "美股风险胃口（HY 信用利差）", "华尔街",
-            `缺什么：HY 信用利差（FRED 序列 BAMLH0A0HYM2，ICE 美银高收益债 OAS）——它是私有指数，FRED 是唯一的免费分发渠道，没有官方替代源，本台不拿估算或代理值冒充它${alsoMissing.length ? `；同一批没拉到的还有 ${alsoMissing.join("、")}，同为 FRED 独占序列` : ""}。为什么缺：FRED API 本次未返回（逐条失败原因见总览的刷新状态与华尔街页的缺口说明）。怎么恢复：不用做任何事——下一次刷新（全量刷新；失败分块用「只重试未完全成功的块」重试）只要 FRED 通了，本条自动恢复成正常信号。数据缺失期间，风险胃口可先看华尔街页的 HYG/IEF 市场代理卡（已明确标注为代理、非官方利差）。`);
+            `缺什么：HY 信用利差（美联储经济数据库 序列 BAMLH0A0HYM2，ICE 美银高收益债 OAS）——它是私有指数，美联储经济数据库 是唯一的免费分发渠道，没有官方替代源，本台不拿估算或代理值冒充它${alsoMissing.length ? `；同一批没拉到的还有 ${alsoMissing.join("、")}，同为 美联储经济数据库 独占序列` : ""}。为什么缺：美联储经济数据库 API 本次未返回（逐条失败原因见总览的刷新状态与华尔街页的缺口说明）。怎么恢复：不用做任何事——下一次刷新（全量刷新；失败分块用「只重试未完全成功的块」重试）只要 美联储经济数据库 通了，本条自动恢复成正常信号。数据缺失期间，风险胃口可先看华尔街页的 HYG/IEF 市场代理卡（已明确标注为代理、非官方利差）。`);
         }
         // Gold cross-check with the real rate. When the real rate is
-        // absent (Treasury curve + FRED both unreachable, so no card
+        // absent (Treasury curve + 美联储经济数据库 both unreachable, so no card
         // was built), the cross-check must not vanish silently: the
         // gold signal carries an explicit 未执行 basis line naming the
         // gap, with the last stored value as background when one
@@ -11521,8 +12988,8 @@ export const Actions = {
         } else if (goldSig && !goldSig.missing) {
           goldSig.basis.push(
             realRateLast
-              ? `交叉验证未执行：本次无实际利率数据，交叉验证未执行——美国 10 年实际利率卡本次未生成（美国财政部官网实际收益率曲线与 FRED 两路本次均未拉到新数据），本条黄金信号只按金价本身的回撤、趋势与动量打分（价格百分位只标位置、不作估值因子），没有纳入实际利率的逆风/顺风核对。库中最后成功落库的实际利率为 ${realRateLast.value.toFixed(2)}%（最后成功日期 ${realRateLast.date}），已不是本次数据、只作背景参考，不计入本次交叉验证；下一次华尔街分块刷新成功后交叉验证自动恢复`
-              : `交叉验证未执行：本次无实际利率数据，交叉验证未执行——美国 10 年实际利率（美国财政部官网每日实际收益率曲线 / FRED 的 DFII10）至今没有成功落库记录，本条黄金信号只按金价本身的回撤、趋势与动量打分（价格百分位只标位置、不作估值因子），没有纳入实际利率的逆风/顺风核对；华尔街分块刷新成功拉到实际利率后，交叉验证自动恢复`,
+              ? `交叉验证未执行：本次无实际利率数据，交叉验证未执行——美国 10 年实际利率卡本次未生成（美国财政部官网实际收益率曲线与 美联储经济数据库 两路本次均未拉到新数据），本条黄金信号只按金价本身的回撤、趋势与动量打分（价格百分位只标位置、不作估值因子），没有纳入实际利率的逆风/顺风核对。库中最后成功保存的实际利率为 ${realRateLast.value.toFixed(2)}%（最后成功日期 ${realRateLast.date}），已不是本次数据、只作背景参考，不计入本次交叉验证；下一次华尔街分块刷新成功后交叉验证自动恢复`
+              : `交叉验证未执行：本次无实际利率数据，交叉验证未执行——美国 10 年实际利率（美国财政部官网每日实际收益率曲线 / 美联储经济数据库 的 DFII10）至今没有成功保存记录，本条黄金信号只按金价本身的回撤、趋势与动量打分（价格百分位只标位置、不作估值因子），没有纳入实际利率的逆风/顺风核对；华尔街分块刷新成功拉到实际利率后，交叉验证自动恢复`,
           );
           goldSig.basisBars.push(null);
         }
@@ -11595,6 +13062,182 @@ export const Actions = {
           missingSignal("stockBondCorr", "股债相关性（标普 500 vs 美债 TLT）", "组合",
             "缺什么：组合页相关性矩阵里标普 500 × TLT 这一格本次没有算出来（需要两条序列近 1 年的日收益有至少 60 个共同交易日，本次刷新至少有一条没取到或历史太短）。为什么缺：多为行情接口临时失败。怎么恢复：不用做任何事——下一次刷新（点右上角「刷新数据」全量刷新；若刷新后仍有未完全成功的分块，在刷新面板里点「只重试未完全成功的块」，把所有失败分块一起重试）数据齐了，相关矩阵和本条信号会一起恢复。");
         }
+      }
+
+      // ---- v2.9 signal completion: every group to 3 (美股 6) so no
+      // group renders a lone card. All inputs are already-stored
+      // series / already-computed blocks (derived / fred / style /
+      // portfolio correlations / cnMoney) — no new pipeline. A missing
+      // input yields the same 数据未到 status card as every other slot.
+      {
+        const pushSig = (
+          key: string, name: string, group: string, score: number, verdict: string,
+          headline: string, basis: string[], caution: string, date: string,
+          headlineBar: { pct: number; invert: boolean } | null = null,
+        ) => {
+          const { tone } = verdictFor(score);
+          signals.push({
+            key, name, group, verdict, tone, score, headline, basis,
+            basisBars: basis.map(() => null), headlineBar, caution, date, missing: "",
+          });
+        };
+        const miss = (key: string, name: string, group: string, what: string) =>
+          missingSignal(key, name, group, `缺什么：${what}本次没有算出来。为什么缺：多为行情或数据源接口临时失败。怎么恢复：不用做任何事——下一次刷新数据齐了，本条自动恢复成正常信号；缺失期间不拿旧值代替。`);
+
+        // 美股 +2: VIX term structure, equity risk premium proxy.
+        const vixTermInd = derived.find((d) => d.key === "vixTerm");
+        const vixInst = byKey.get("vix");
+        if (vixTermInd && vixInst) {
+          const inv = vixTermInd.value > 0;
+          pushSig("vixTermSig", "波动率期限结构（VIX − VIX3M）", "美股",
+            inv ? -2 : vixInst.price >= 30 ? -1 : vixInst.price <= 15 ? 0.5 : 0,
+            inv ? "期限结构倒挂 · 恐慌未退" : "期限结构正向 · 恐慌未失控",
+            `VIX ${vixInst.price.toFixed(1)}，VIX−VIX3M = ${vixTermInd.value.toFixed(2)} 点：${inv ? "现货恐慌贵过 3 个月，压力集中在眼前" : "远端更贵，是平静期的常态结构"}`,
+            ["触发条件（写死）：VIX−VIX3M > 0（倒挂）→ 判定「恐慌未退」，暂停新增风险仓位；回到负值且 VIX 跌回 20 下方，判定解除。",
+             "读法：倒挂比 VIX 绝对值更早恢复正常——它转正说明市场在为眼前的事件付高价，转负说明事件恐慌在退潮。"],
+            "失效条件：重大事件（议息、非农）前夜的短暂倒挂是事件定价、不是趋势恐慌；事件落地后两日内不回负，才按压力事件处理。",
+            vixTermInd.date);
+        } else miss("vixTermSig", "波动率期限结构（VIX − VIX3M）", "美股", "VIX 与 VIX3M 期限结构差");
+        const spxPe = peStatsByKey.get("spx");
+        const us10Yield = yieldsBlock?.us.find((t) => t.key === "us10y")?.yieldPct;
+        if (spxPe && us10Yield !== undefined && spxPe.current > 0) {
+          const erp = Math.round((100 / spxPe.current - us10Yield) * 100) / 100;
+          pushSig("usErp", "美股股债性价比（盈利收益率 − 10 年美债）", "美股",
+            erp >= 2 ? 1.5 : erp >= 1 ? 0.5 : erp >= 0 ? 0 : erp >= -1 ? -1 : -2,
+            erp >= 1 ? "股票相对债券有补偿" : erp >= 0 ? "股债补偿薄" : "股票相对债券无补偿",
+            `标普 500 盈利收益率 ${(100 / spxPe.current).toFixed(2)}%（TTM PE ${spxPe.current} 倍）减 10 年美债 ${us10Yield.toFixed(2)}% = ${erp.toFixed(2)} 个百分点`,
+            ["读法：买股票承担的风险，至少要比无风险的 10 年美债多赚一截才划算。这条差值转负的年代（2022 年后多次），股票相对债券的性价比在历史低位，靠盈利增长兑现估值。",
+             `PE 口径：${spxPe.source}，数据日期 ${spxPe.lastDate}；收益率取同日 10 年美债。`],
+            "失效条件：盈利收益率用的是过去 12 个月利润，盈利衰退时它会虚高；利润连续两季下滑时本条要打折看。",
+            spxPe.lastDate);
+        } else miss("usErp", "美股股债性价比（盈利收益率 − 10 年美债）", "美股", "标普 500 历史 PE 或 10 年美债收益率");
+
+        // 美股红利 +1: VYM (quality SCHD / high-yield SPYD / broad VYM).
+        equitySignal("vym", "美股高股息（VYM）", "美股红利",
+          ["VYM 是市值加权的高股息大盘股组合，股息率居中、成分最分散，是红利三只里的“基准款”——SCHD 偏质量、SPYD 偏极端高息，VYM 在中间"],
+          "红利策略的代价是牛市跑输成长股：若相对强弱连续两个季度垫底且股息率优势消失，再评估是否换仓。");
+
+        // A股红利 +2: ERP proxy signal, dividend-yield level signal.
+        const erpInd = cnMoney.find((c) => c.key === "erpProxy");
+        if (erpInd) {
+          const v = erpInd.value;
+          pushSig("cnErp", "A股股债性价比（红利股息率 − 10 年国债）", "A股红利",
+            v >= 2 ? 2 : v >= 1 ? 1 : v >= 0 ? 0 : -1.5,
+            v >= 1 ? "红利相对国债便宜" : v >= 0 ? "红利相对国债中性" : "红利相对国债不便宜",
+            `红利低波股息率高于 10 年国债收益率 ${v.toFixed(2)} 个百分点${erpInd.stats ? `，处在样本百分位 ${erpInd.stats.percentile}` : ""}`,
+            ["读法：利差越宽，红利资产相对国债越便宜、股息对利率的补偿越厚；利差收窄到历史低位，说明红利被买贵了或国债收益率在上行。",
+             "口径：ETF 口径代理（512890 跟踪指数的官方股息率减同日 10 年国债收益率），不是全市场股息率，与 A 股页股债性价比卡同一数值。"],
+            "失效条件：股息率样本由中证官网每日文件逐日积累、样本尚短，百分位只作粗参考；利差的绝对水平（个百分点）比百分位更可信。",
+            erpInd.date, erpInd.stats ? { pct: erpInd.stats.percentile, invert: true } : null);
+        } else miss("cnErp", "A股股债性价比（红利股息率 − 10 年国债）", "A股红利", "股债性价比利差（红利股息率与 10 年国债收益率）");
+        const divItem = dividend.find((d) => d.key === "sec_divlow");
+        if (divItem && divItem.divYieldPct != null) {
+          const dy = divItem.divYieldPct;
+          pushSig("divYieldLevel", "红利股息率水平（512890 跟踪指数）", "A股红利",
+            dy >= 5 ? 2 : dy >= 4 ? 1 : dy >= 3 ? 0 : -1.5,
+            dy >= 4 ? "股息率处在高位区" : dy >= 3 ? "股息率中性" : "股息率已被价格摊薄",
+            `红利低波跟踪指数股息率 ${dy.toFixed(2)}%（${divItem.date}，中证指数官网口径）`,
+            ["读法：红利策略的收益大头来自股息。股息率被价格涨幅摊薄到 3% 下方时，防御性打折、未来收益要靠价格继续涨来补；股息率在 5% 上方时，光股息就跑赢绝大多数债券。",
+             "与上一条对照：本条看股息率的绝对水平，上一条看它相对国债的利差，两条同向时结论最硬。"],
+            "失效条件：成分股大面积削减分红时，历史股息率会高估未来股息；年报季分红预案公布后要复核。",
+            divItem.date);
+        } else miss("divYieldLevel", "红利股息率水平（512890 跟踪指数）", "A股红利", "红利低波跟踪指数的官方股息率");
+
+        // 贵金属 +2: gold/silver ratio, real-rate level.
+        const gsr = derived.find((d) => d.key === "goldSilverRatio");
+        if (gsr) {
+          const v = gsr.value;
+          pushSig("goldSilverSig", "金银比（白银相对位置）", "贵金属",
+            v >= 90 ? 1 : v >= 80 ? 0.5 : v <= 55 ? -1 : 0,
+            v >= 80 ? "白银相对便宜" : v <= 55 ? "白银相对偏贵" : "金银比处在常见区间",
+            `金银比 ${v.toFixed(1)} 倍${gsr.stats ? `，处在统计窗口百分位 ${gsr.stats.percentile}` : ""}`,
+            ["读法：金银比冲高通常出现在避险情绪浓、工业需求弱的时候；历史上极端高位（如 2020 年的 120 倍）之后，白银常有补涨。比值低位则说明白银已经跑在前面。",
+             "这是相对位置信号、不是方向信号：它说白银相对黄金便宜，不说贵金属整体会涨。"],
+            "失效条件：白银工业属性强，制造业衰退时金银比可以长期停在高位，补涨不一定来。",
+            gsr.date, gsr.stats ? { pct: gsr.stats.percentile, invert: false } : null);
+        } else miss("goldSilverSig", "金银比（白银相对位置）", "贵金属", "金银比（黄金与白银价格序列）");
+        const realInd = fred.find((f) => f.key === "realRate");
+        if (realInd) {
+          const v = realInd.value;
+          pushSig("realRateSig", "实际利率对黄金的逆风（10 年 TIPS）", "贵金属",
+            v >= 2 ? -1.5 : v >= 1 ? -0.5 : v >= 0 ? 0.5 : 1.5,
+            v >= 2 ? "实际利率高位 · 金价逆风强" : v >= 1 ? "实际利率偏高 · 逆风温和" : "实际利率温和 · 逆风弱",
+            `美国 10 年实际利率 ${v.toFixed(2)}%${realInd.stats ? `，处在统计窗口百分位 ${realInd.stats.percentile}` : ""}`,
+            ["读法：实际利率是持有不生息黄金的机会成本。它见顶回落，金价的顺风才真正回来；它持续上行，金价要靠央行购金等力量硬扛。",
+             "与黄金信号对照：黄金信号按金价本身的趋势打分，本条看它的对手盘，两条背离时（金价强但实际利率也在涨）要多留个心眼。"],
+            "失效条件：央行购金与避险买盘足够强时，金价可以无视实际利率上行（2024–2025 年出现过）；本条只量逆风大小，不预言金价方向。",
+            realInd.date, realInd.stats ? { pct: realInd.stats.percentile, invert: true } : null);
+        } else miss("realRateSig", "实际利率对黄金的逆风（10 年 TIPS）", "贵金属", "美国 10 年实际利率");
+
+        // 华尔街 +2: IG spread, NFCI.
+        const igInd = fred.find((f) => f.key === "igSpread");
+        if (igInd) {
+          const v = igInd.value;
+          pushSig("igCredit", "投资级信用利差（IG OAS）", "华尔街",
+            v >= 2 ? 1.5 : v >= 1.2 ? 0.5 : v >= 0.8 ? 0 : -1,
+            v >= 1.2 ? "IG 利差走阔 · 避险在升级" : v >= 0.8 ? "IG 利差正常" : "IG 利差极窄 · 补偿很薄",
+            `IG 利差 ${v.toFixed(2)}%${igInd.stats ? `，处在样本百分位 ${igInd.stats.percentile}` : ""}`,
+            ["读法：大公司债比国债多给的利息。IG 利差平时很稳，一旦它都开始快速走阔，说明恐慌从垃圾债蔓延到了优质公司，是系统性压力的信号；它极窄时则是市场在抢风险。",
+             "与 HY 利差对照：HY 先动、IG 跟上 = 压力在扩散；只有 HY 动 = 局部信用事件。"],
+            "失效条件：利差样本经美联储经济数据库分发、只有近约 3 年历史，百分位是短样本口径；绝对水平（%）比百分位更可信。",
+            igInd.date, igInd.stats ? { pct: igInd.stats.percentile, invert: true } : null);
+        } else miss("igCredit", "投资级信用利差（IG OAS）", "华尔街", "IG 投资级利差（美联储经济数据库独占序列）");
+        const nfciInd = fred.find((f) => f.key === "nfci");
+        if (nfciInd) {
+          const v = nfciInd.value;
+          pushSig("nfciSig", "金融条件（芝加哥联储 NFCI）", "华尔街",
+            v > 0.3 ? -1.5 : v > -0.2 ? 0 : 1,
+            v > 0.3 ? "金融条件偏紧" : v > -0.2 ? "金融条件中性" : "金融条件宽松",
+            `NFCI ${v.toFixed(2)}（正数 = 钱紧，负数 = 钱松）${nfciInd.stats ? `，处在统计窗口百分位 ${nfciInd.stats.percentile}` : ""}`,
+            ["读法：把利率、利差、杠杆等上百个指标压成一个数，是“体感版”货币政策。有时美联储没降息，但市场自己把条件放松了（股市大涨、利差收窄），风险资产照样有顺风。",
+             "周频发布、滞后一周左右，看趋势不看单周跳动。"],
+            "失效条件：NFCI 含股市本身的成分，股市大跌它自动变紧——它是同步温度计、不是领先指标，不能拿它预测股市方向。",
+            nfciInd.date, nfciInd.stats ? { pct: nfciInd.stats.percentile, invert: false } : null);
+        } else miss("nfciSig", "金融条件（芝加哥联储 NFCI）", "华尔街", "芝加哥联储金融条件指数");
+
+        // A股风格 +2: size, value/growth (from style cards).
+        for (const spec of [
+          { styleKey: "styleSmallLarge", key: "styleSizeSig", name: "A股大小盘风格（中证1000 vs 沪深300）", a: "小盘", b: "大盘" },
+          { styleKey: "styleValueGrowthCN", key: "styleValueSig", name: "A股价值成长风格（沪深300价值 vs 成长）", a: "大盘价值", b: "大盘成长" },
+        ]) {
+          const card = style.find((x) => x.key === spec.styleKey);
+          if (card) {
+            const v = card.value;
+            pushSig(spec.key, spec.name, "A股风格",
+              Math.round(Math.max(-2, Math.min(2, v / 4)) * 10) / 10,
+              v >= 3 ? `${spec.a}占优延续` : v <= -3 ? `${spec.b}占优延续` : "风格均衡",
+              `近 3 月${spec.a}相对${spec.b} ${v >= 0 ? "+" : ""}${v.toFixed(1)}%${card.stats ? `（统计窗口百分位 ${card.stats.percentile}）` : ""}`,
+              ["风格信号不是买卖信号，是“往哪边配”的提示：占优的一方趋势更顺，但百分位冲到极端（>90 或 <10）时，跷跷板反转的风险在累积。",
+               `口径：两只 ETF 近 63 个交易日对数收益之差，与组合页风格因子卡同一数值。`],
+              "风格切换的确认要看相对强弱连续两周同向；单周异动多是事件驱动，别急着全仓换风格。",
+              card.date, card.stats ? { pct: card.stats.percentile, invert: false } : null);
+          } else miss(spec.key, spec.name, "A股风格", `${spec.name}的相对强弱序列`);
+        }
+
+        // 组合 +2: stock-gold and CN stock-bond correlations.
+        for (const spec of [
+          { a: "spx", b: "gold", key: "stockGoldCorr", name: "股金相关性（标普 500 vs 黄金）", pair: "标普 500 与黄金" },
+          { a: "csi300", b: "bond10y", key: "cnStockBondCorr", name: "A股股债相关性（沪深300 vs 中国国债）", pair: "沪深 300 与 10 年国债 ETF" },
+        ]) {
+          const hit = portfolio.correlations.find(
+            (c) => (c.a === spec.a && c.b === spec.b) || (c.a === spec.b && c.b === spec.a),
+          );
+          if (hit) {
+            const v = hit.v;
+            pushSig(spec.key, spec.name, "组合",
+              v <= -0.25 ? 2 : v <= -0.1 ? 1 : v < 0.1 ? 0 : v < 0.3 ? -1 : -2,
+              v <= -0.1 ? "负相关 · 分散有效" : v >= 0.1 ? "正相关 · 分散打折" : "接近零 · 各走各的",
+              `${spec.pair}近 1 年日收益相关系数 ${v}`,
+              ["口径：近 252 个交易日日对数收益、共同交易日对齐的 Pearson 相关，与组合页相关性矩阵同一格、同一数值。",
+               "触发条件：≤ −0.2 分散保护成立；≥ +0.2 两者同涨同跌、分散失效，要靠现金补位；中间是过渡区，只提示、不下结论。"],
+              "失效条件：252 日滚动是慢变量，环境切换时转身慢；暴跌日里到底接不接得住，要另看模拟组合的历史回撤。",
+              byKey.get(spec.a)?.date ?? "");
+          } else miss(spec.key, spec.name, "组合", `${spec.pair}的相关系数（组合页相关矩阵）`);
+        }
+
+        // Stable group order for the page and the overview chips.
+        const groupOrder = ["债券", "美股", "美股红利", "A股红利", "A股", "贵金属", "华尔街", "A股风格", "组合"];
+        signals.sort((x, y) => groupOrder.indexOf(x.group) - groupOrder.indexOf(y.group));
       }
 
       // ---- 抄底逃顶指数 (v120, 2026-11-22): 10 bottom + 10 top
@@ -11730,7 +13373,7 @@ export const Actions = {
           hyOk ? hyOk.value : null,
           hyOk ? `${hyOk.value.toFixed(2)}%` : NO_DATA,
           "> 4.0%", hyOk ? hyOk.value > 4 : null, null, hyOk?.date ?? "",
-          "FRED ICE BofA 美国高收益 OAS");
+          "美联储经济数据库 ICE BofA 美国高收益 OAS");
         push("B9", "bottom", "AAII 个人投资者看多比例",
           null, NO_DATA, "< 25%", null, null, "",
           "AAII 情绪调查（官网机器人验证，暂无可用数据源）");
@@ -11762,7 +13405,7 @@ export const Actions = {
             "> 80", fwdSpx.percentile > 80, fwdSpx.percentile, fwdSpx.date, fwdSpx.source);
         } else if (fwdSpx) {
           push("T4", "top", "标普前瞻 PE 历史百分位",
-            null, `前瞻 PE ${fwdSpx.value}×；百分位积累中（已记录 ${fwdSpx.n} 期，满 8 期起算）`,
+            null, `前瞻 PE ${fwdSpx.value}×；百分位样本还不够（已记录 ${fwdSpx.n} 期，满 8 期起算）`,
             "> 80", null, null, fwdSpx.date, fwdSpx.source);
         } else {
           push("T4", "top", "标普前瞻 PE 历史百分位",
@@ -11793,7 +13436,7 @@ export const Actions = {
           hyOk ? hyOk.value : null,
           hyOk ? `${hyOk.value.toFixed(2)}%` : NO_DATA,
           "< 3.0%", hyOk ? hyOk.value < 3 : null, null, hyOk?.date ?? "",
-          "FRED ICE BofA 美国高收益 OAS");
+          "美联储经济数据库 ICE BofA 美国高收益 OAS");
         push("T10", "top", "标普成分股高于 50 日均线比例",
           null, NO_DATA, "> 85%", null, null, "",
           "成分股宽度（StockCharts $SPXA50R，无公开 API）");
@@ -11808,7 +13451,7 @@ export const Actions = {
         const zone: "bottom" | "neutral" | "top" | null =
           composite === null ? null : composite <= -50 ? "bottom" : composite >= 30 ? "top" : "neutral";
         // asOf = the newest stored SPX close — the trading day this
-        // composite is computed "as of". Slower series (FRED HY lags
+        // composite is computed "as of". Slower series (美联储经济数据库 HY lags
         // a day by publication design; FINRA is monthly; forward PE
         // is edition-dated) carry their own dates in their rows, so
         // they never drag the headline date backwards.
@@ -11817,7 +13460,7 @@ export const Actions = {
         // ---- History: trailing ~2 years, day-by-day recomputation
         // over the 11 daily-recomputable signals ONLY (B1/B2/B3/B5/
         // B6/B8/B10 + T2/T3/T8/T9). Series align by an as-of pointer
-        // over each series' own dates (FRED HY publishes on business
+        // over each series' own dates (美联储经济数据库 HY publishes on business
         // days, the price series on trading days; NDX/DXY index by
         // exact date since all three share the US trading calendar).
         const hist: BtBlock["history"] = [];
@@ -11926,6 +13569,63 @@ export const Actions = {
         };
       }
 
+      // Cross-page consistency self-check (v2.3): hero, instruments,
+      // yields and signals are assembled from the same stored series in
+      // this one payload, so any divergence is a bug — warn loudly with
+      // the key and both values instead of letting pages disagree.
+      const signalCounts = {
+        total: signals.length,
+        valid: signals.filter((x) => !x.missing).length,
+        missing: signals.filter((x) => !!x.missing).length,
+      };
+      if (signalCounts.valid + signalCounts.missing !== signalCounts.total) {
+        console.warn(`[dashboard-consistency] signals 计数不自洽 total=${signalCounts.total} valid=${signalCounts.valid} missing=${signalCounts.missing}`);
+      }
+      const seenSignalKeys = new Set<string>();
+      for (const x of signals) {
+        if (seenSignalKeys.has(x.key)) console.warn(`[dashboard-consistency] signals 重复 key=${x.key}`);
+        seenSignalKeys.add(x.key);
+        if (!!x.missing !== (x.verdict === "数据未到")) {
+          console.warn(`[dashboard-consistency] signal key=${x.key} missing=${JSON.stringify(x.missing)} 与 verdict=${x.verdict} 不一致`);
+        }
+      }
+      for (const h of hero) {
+        const inst = byKey.get(h.key);
+        if (!inst) continue;
+        if (h.value !== inst.price) console.warn(`[dashboard-consistency] hero/instrument key=${h.key} value hero=${h.value} instrument=${inst.price}`);
+        if (h.changePct !== inst.changePct) console.warn(`[dashboard-consistency] hero/instrument key=${h.key} changePct hero=${h.changePct} instrument=${inst.changePct}`);
+        if (h.date !== inst.date) console.warn(`[dashboard-consistency] hero/instrument key=${h.key} date hero=${h.date} instrument=${inst.date}`);
+      }
+      const heroCn10 = hero.find((h) => h.key === "cn10y");
+      const yieldCn10 = yieldsBlock?.cn.find((t) => t.key === "cn10y");
+      if (heroCn10 && yieldCn10 && heroCn10.value !== yieldCn10.yieldPct) {
+        console.warn(`[dashboard-consistency] cn10y hero=${heroCn10.value} yields.cn=${yieldCn10.yieldPct}`);
+      }
+      if (heroCn10 && yieldsBlock && heroCn10.date !== yieldsBlock.date) {
+        console.warn(`[dashboard-consistency] cn10y date hero=${heroCn10.date} yields=${yieldsBlock.date}`);
+      }
+      const asOf = [...hero.map((h) => h.date), ...instruments.map((i) => i.date), yieldsBlock?.date ?? ""]
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+        .sort()
+        .pop() ?? "";
+
+      const goldRealRate: DashboardPayload["goldRealRate"] = (() => {
+        const card = fred.find((f) => f.key === "realRate");
+        if (card && !card.dataNote.includes("降级展示")) {
+          return { status: "ok", value: card.value, date: card.date, points: realRateLast?.points ?? 0, note: "" };
+        }
+        if (realRateLast) {
+          return {
+            status: card ? "degraded" : "stale",
+            value: realRateLast.value,
+            date: realRateLast.date,
+            points: realRateLast.points,
+            note: `实际利率降级展示：最后成功取得 ${realRateLast.date} 为 ${realRateLast.value.toFixed(2)}%（共 ${realRateLast.points} 个点），不是今日值；下一次刷新成功后自动恢复为当前卡`,
+          };
+        }
+        return { status: "missing", value: null, date: "", points: 0, note: "实际利率尚未取得：美国财政部实际收益率曲线与备用源都未拉到，黄金页先看金价本身与金银比，不拿名义利率冒充实际利率" };
+      })();
+
       const result: DashboardPayload = {
         hasData: true,
         windowDays,
@@ -11935,6 +13635,8 @@ export const Actions = {
           .sort((a, b) => (a.key < b.key ? -1 : 1)),
         stages,
         updatedAt: lastLog ? lastLog.finishedAt.toISOString() : null,
+        asOf,
+        signalCounts,
         refreshStatus: aggRefreshStatus,
         refreshDetail: aggRefreshDetail,
         hero,
@@ -11949,12 +13651,18 @@ export const Actions = {
         fred,
         realRateLast,
         macroFred,
+        dividend,
+        sectorDivYield,
+        goldRealRate,
+        wallstStatus,
+        macroStatus,
         cnMoney,
         marginCn,
         marginUs,
         fearGreed,
         bottomTop,
         aiHardware,
+        sectorValuation,
         style,
         seasonality,
         breadth,

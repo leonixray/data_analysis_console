@@ -7,7 +7,7 @@
 // local compatibility layer instead of the Muse-only package.
 // Output goes to `standalone/dist/` (served by `standalone/src/server.ts`).
 
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import tailwindPlugin from "bun-plugin-tailwind";
@@ -25,10 +25,14 @@ const platformVersion = await readFile(join(REPO_ROOT, "space.json"), "utf8")
   .then((text) => JSON.parse(text).platformVersion as number)
   .catch(() => 0);
 
+// Clean stale hashed assets so deploys never serve orphaned bundles.
+await rm(OUTDIR, { recursive: true, force: true });
+
 const result = await Bun.build({
   entrypoints: [ENTRY],
   outdir: OUTDIR,
   minify: true,
+  splitting: true,
   define: {
     "process.env.NODE_ENV": JSON.stringify("production"),
     __HATCH_SPACE_PLATFORM_VERSION__: JSON.stringify(platformVersion),

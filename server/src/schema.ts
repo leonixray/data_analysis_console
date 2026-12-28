@@ -171,6 +171,36 @@ export const aiNews = sqliteTable(
   (t) => [uniqueIndex("ai_news_url").on(t.url)],
 );
 
+// 板块估值 module (v126): one row per (S&P 500 GICS sector, snapshot
+// date, kind). kind = "monthly" rows are Siblis Research month-end
+// snapshots (TTM PE + Siblis forward PE + implied growth + 1y/3y/5y
+// annualised earnings growth); kind = "yearend" rows are the Dec
+// year-end TTM PEs from Siblis's historical table (2016 →), used for
+// the 10-year mean (average of year-end values) and the per-card
+// mini line. A year-end TTM PE that was negative at the source
+// (Energy 2016 / 2020) is stored as trailing_pe NULL — the page
+// prints 负值 for that point and the mean excludes it. The FactSet
+// forward PEs are NOT duplicated here: they live in forward_pe
+// (fwd_xlb…fwd_xly) and the dashboard block reuses the sec_*
+// instruments' fwdPe objects.
+export const sectorValuation = sqliteTable(
+  "sector_valuation",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    sectorKey: text("sector_key").notNull(), // xlb | xlc | xle | xlf | xli | xlk | xlp | xlre | xlu | xlv | xly
+    date: text("date").notNull(), // YYYY-MM-DD (month-end snapshot, or YYYY-12-31 for yearend rows)
+    kind: text("kind").notNull(), // "monthly" | "yearend"
+    trailingPe: real("trailing_pe"),
+    forwardPeSiblis: real("forward_pe_siblis"),
+    impliedGrowth: real("implied_growth"), // percent, e.g. 87.2 = +87.2%
+    growth1y: real("growth_1y"), // percent
+    growth3y: real("growth_3y"), // percent, annualised
+    growth5y: real("growth_5y"), // percent, annualised
+    source: text("source").notNull().default(""),
+  },
+  (t) => [uniqueIndex("sector_valuation_key_date_kind").on(t.sectorKey, t.date, t.kind)],
+);
+
 export const refreshLog = sqliteTable("refresh_log", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   finishedAt: integer("finished_at", { mode: "timestamp_ms" })

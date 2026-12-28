@@ -92,6 +92,13 @@
       "when": 1795363445683,
       "tag": "0013_add_ai_hardware_news_table",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1795564613377,
+      "tag": "0014_add_sector_valuation_table",
+      "breakpoints": true
     }
   ]
 }

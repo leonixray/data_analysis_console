@@ -134,7 +134,7 @@ export function CloudDetail({
     <>
               <button type="button" aria-label="关闭个股详情" onClick={() => onClose()} className="fixed inset-0 z-40 cursor-default bg-black/55" />
               <div
-                className="fixed inset-x-0 bottom-0 z-50 mx-auto max-h-[92dvh] w-full max-w-3xl overflow-y-auto rounded-t-3xl bg-[#0a1120] px-4 pb-6 pt-2 text-[#eef2f6] shadow-2xl sm:px-6"
+                className="fixed inset-x-0 bottom-0 z-50 mx-auto max-h-[92dvh] w-full max-w-3xl overflow-y-auto rounded-t-3xl bg-[#0b0e11] px-4 pb-6 pt-2 text-[#eef2f6] shadow-2xl sm:px-6"
                 role="dialog"
                 aria-modal="true"
                 aria-label={`${detailStock.name} ${detailStock.code} 个股详情`}
@@ -235,7 +235,7 @@ export function CloudDetail({
                       {(() => {
                         const lastTick = intraGeom.axisTicks.find((t) => t.v === intraGeom.last);
                         return lastTick ? (
-                          <span className="absolute right-0 -translate-y-1/2 whitespace-nowrap rounded-full bg-white px-1.5 py-0.5 text-[11px] font-semibold text-[#0a1120]" style={{ top: `${lastTick.pct}%` }}>
+                          <span className="absolute right-0 -translate-y-1/2 whitespace-nowrap rounded-full bg-white px-1.5 py-0.5 text-[11px] font-semibold text-[#0b0e11]" style={{ top: `${lastTick.pct}%` }}>
                             {fmt(intraGeom.last, 2)}
                           </span>
                         ) : null;
@@ -260,10 +260,10 @@ export function CloudDetail({
                 ) : detailPeriod === "d1" ? (
                   <div className="mt-3">
                     {periodChips}
-                    <p className="mt-1.5 text-[11px] text-[#8b98a9]">{loading ? "日内分时拉取中…" : "日内分时本次未取到，先看各时段涨跌"}</p>
+                    <p className="mt-1.5 text-[11px] text-[#8b98a9]">{loading ? "日内分时加载中…" : "日内分时暂未获取到，先看各时段涨跌"}</p>
                   </div>
                 ) : (
-                  <div className="mt-3 rounded-xl bg-white/5 px-3 py-3">
+                  <div className="mt-3 rounded-md bg-white/5 px-3 py-3">
                     <span className="text-sm text-[#aeb8c2]">{CLOUD_PERIODS.find((p) => p.id === detailPeriod)?.label}涨跌 </span>
                     <span className="text-xl font-bold">{signed(cloudRet(detailStock, detailPeriod), 2)}%</span>
                   </div>
@@ -284,7 +284,7 @@ export function CloudDetail({
                 </div>
 
                 {loading && !sd ? (
-                  <p className="mt-4 text-sm text-[#8b98a9]">正在拉取个股详情（报价、分时与估值）…</p>
+                  <p className="mt-4 text-sm text-[#8b98a9]">正在加载个股详情（报价、分时与估值）…</p>
                 ) : (
                   <>
                     <div className="mt-4 grid grid-cols-4 gap-x-3 gap-y-3.5">
@@ -321,7 +321,7 @@ export function CloudDetail({
                       {drawerCell("市净率", sd?.pb != null ? fmt(sd.pb, 1) : null)}
                       {drawerCell("指数权重", fmtWeightPct(detailStock.weight))}
                     </div>
-                    {drawerAnyMissing ? <p className="mt-2 text-[11px] text-[#8b98a9]">标「—」的字段为数据源本次未提供，未做估算。</p> : null}
+                    {drawerAnyMissing ? <p className="mt-2 text-[11px] text-[#8b98a9]">标「—」的字段暂未提供，未做估算。</p> : null}
                   </>
                 )}
 
@@ -337,10 +337,11 @@ export function CloudDetail({
                     "5 年市盈率百分位：暂无可靠历史 EPS 序列，未做估算。"
                   )}
                 </p>
-                {/* Same coloured percentile scale as the main dashboard's
-                    PctBar / LabelChip (green = low vs own history =
-                    relatively cheap, red = high = expensive), drawn
-                    locally because PctBar is not exported from App.tsx.
+                {/* Percentile scale in semantic colours (v2.8: blue =
+                    low vs own history = relatively cheap, orange =
+                    high = expensive; red/green stay price-direction
+                    only), drawn locally because PctBar is not
+                    exported from App.tsx.
                     The track is translucent white to sit on the drawer's
                     dark surface, like the 52-week range bar above. */}
                 {sd?.peHist ? (
@@ -354,7 +355,7 @@ export function CloudDetail({
                         className="absolute inset-y-0 left-0 rounded-full"
                         style={{
                           width: `${Math.min(100, Math.max(0, sd.peHist.percentile))}%`,
-                          background: "linear-gradient(90deg, var(--down), var(--gold) 50%, var(--up))",
+                          background: "linear-gradient(90deg, var(--good), var(--gold) 50%, var(--bad))",
                         }}
                       />
                       <div
@@ -365,15 +366,18 @@ export function CloudDetail({
                     <span
                       className={`inline-block shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${
                         sd.peHist.percentile >= 75
-                          ? "bg-[#c0392b]/30 text-[#ffb3a7]"
+                          ? "bg-[var(--bad-bg)] text-[var(--bad)]"
                           : sd.peHist.percentile <= 25
-                            ? "bg-[#1e7d4f]/30 text-[#8fe3b6]"
+                            ? "bg-[var(--good-bg)] text-[var(--good)]"
                             : "bg-white/10 text-[#aeb8c2]"
                       }`}
                     >
                       {sd.peHist.percentile >= 95 ? "极端偏高" : sd.peHist.percentile >= 75 ? "偏高" : sd.peHist.percentile > 25 ? "中性" : sd.peHist.percentile > 5 ? "偏低" : "极端偏低"}
                     </span>
                   </div>
+                ) : null}
+                {sd?.peHist ? (
+                  <div aria-hidden className="pct-end-labels mt-0.5"><span>0</span><span>100</span></div>
                 ) : null}
                 <p className="mt-2 text-xs leading-relaxed text-[#8b98a9]">
                   拉动{indexName} {Math.abs(detailContrib) < 0.005 ? "不足 0.01" : signed(detailContrib, 2)} 个百分点 · {detailVsSector >= 0 ? "领先" : "落后"}
@@ -391,7 +395,7 @@ export function CloudDetail({
                           ]
                             .filter(Boolean)
                             .join(" · ")}{" "}
-                  · 数据日期 {detailStock.date} · 报价与基本面按需拉取自 Yahoo Finance
+                  · 数据日期 {detailStock.date} · 报价与基本面来自 Yahoo Finance
                 </p>
 
                 {detailPeers.length > 0 ? (
@@ -405,7 +409,7 @@ export function CloudDetail({
                           type="button"
                           onClick={() => onSelectPeer(s)}
                           aria-label={`查看 ${cloudHeadline(s, market)} ${s.code} 详情，${effSession === "pre" ? "盘前" : (CLOUD_PERIODS.find((p) => p.id === detailPeriod)?.label ?? "")}涨跌 ${pv == null ? "暂无" : `${signed(pv, 2)}%`}`}
-                          className="rounded-xl px-3 py-2 text-center"
+                          className="rounded-md px-3 py-2 text-center"
                           style={{
                             background: pv == null ? "#5a6572" : cloudTileBg(pv, pcap),
                             color: pv == null ? "#fff" : cloudTileFg(pv, pcap),
